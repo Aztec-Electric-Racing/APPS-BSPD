@@ -120,6 +120,7 @@ uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len);
 
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
 uint8_t CDC_SendString(const char* str);
+void CDC_ProcessTx(void);
 /* USER CODE END EXPORTED_FUNCTIONS */
 
 /**

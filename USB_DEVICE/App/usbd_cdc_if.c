@@ -105,6 +105,13 @@ volatile uint8_t UsbPortJustOpened = 0;
 static uint8_t LineBuffer[USER_RX_BUFFER_SIZE];
 static uint32_t LineLength = 0;
 
+#define CDC_TX_QUEUE_SIZE 4096U
+static uint8_t TxQueue[CDC_TX_QUEUE_SIZE];
+static volatile uint16_t TxQueueHead = 0U;
+static volatile uint16_t TxQueueTail = 0U;
+static volatile uint8_t TxTransferInFlight = 0U;
+static volatile uint16_t TxTransferLength = 0U;
+
 /* Line coding reported to the host: 115200 baud, 1 stop bit, no parity, 8 data bits */
 static uint8_t LineCoding[7] = { 0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08 };
 /* USER CODE END PRIVATE_VARIABLES */
@@ -168,6 +175,8 @@ static int8_t CDC_Init_HS(void)
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceHS, UserTxBufferHS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceHS, UserRxBufferHS);
+  TxTransferLength = 0U;
+  TxTransferInFlight = 0U;
   UsbPortOpen = 0;
   return (USBD_OK);
   /* USER CODE END 8 */
@@ -181,6 +190,8 @@ static int8_t CDC_Init_HS(void)
 static int8_t CDC_DeInit_HS(void)
 {
   /* USER CODE BEGIN 9 */
+  TxTransferLength = 0U;
+  TxTransferInFlight = 0U;
   UsbPortOpen = 0;
   return (USBD_OK);
   /* USER CODE END 9 */
@@ -359,44 +370,98 @@ static int8_t CDC_TransmitCplt_HS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
   UNUSED(Buf);
   UNUSED(Len);
   UNUSED(epnum);
+  if (TxTransferInFlight != 0U)
+  {
+    TxQueueTail = (uint16_t)((TxQueueTail + TxTransferLength) % CDC_TX_QUEUE_SIZE);
+    TxTransferLength = 0U;
+    TxTransferInFlight = 0U;
+  }
   /* USER CODE END 14 */
   return result;
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+void CDC_ProcessTx(void)
+{
+  uint16_t start;
+  uint16_t length;
+  uint16_t head;
+  uint16_t tail;
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+
+  if ((TxTransferInFlight != 0U) ||
+      (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED) ||
+      (hUsbDeviceHS.pClassData == NULL) || (TxQueueHead == TxQueueTail))
+  {
+    if (primask == 0U) __enable_irq();
+    return;
+  }
+
+  head = TxQueueHead;
+  tail = TxQueueTail;
+  uint32_t queuedBytes = (head >= tail) ?
+                         (uint32_t)(head - tail) :
+                         (CDC_TX_QUEUE_SIZE - (uint32_t)tail + head);
+  length = (uint16_t)queuedBytes;
+  if (length > APP_TX_DATA_SIZE) length = APP_TX_DATA_SIZE;
+  start = tail;
+  TxTransferLength = length;
+  TxTransferInFlight = 1U;
+  if (primask == 0U) __enable_irq();
+
+  for (uint16_t i = 0U; i < length; ++i)
+  {
+    UserTxBufferHS[i] = TxQueue[(start + i) % CDC_TX_QUEUE_SIZE];
+  }
+
+  if (CDC_Transmit_HS(UserTxBufferHS, length) != USBD_OK)
+  {
+    primask = __get_PRIMASK();
+    __disable_irq();
+    TxTransferLength = 0U;
+    TxTransferInFlight = 0U;
+    if (primask == 0U) __enable_irq();
+  }
+}
+
 /**
   * @brief  Sends a null-terminated string over USB CDC.
-  *         The string is copied into UserTxBufferHS, so the caller's buffer
-  *         (e.g. a local char array) can go out of scope right after this returns.
+  *         The string is copied into the persistent queue before returning.
   * @param  str: String to send
-  * @retval USBD_OK if queued, USBD_BUSY if the previous transfer didn't finish in time,
-  *         USBD_FAIL if USB isn't connected/configured.
+  * @retval USBD_OK if queued, USBD_BUSY if the queue is full,
+  *         USBD_FAIL if the input is invalid or USB isn't configured.
   */
 uint8_t CDC_SendString(const char* str)
 {
-  if (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED || hUsbDeviceHS.pClassData == NULL)
+  if ((str == NULL) || (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED) ||
+      (hUsbDeviceHS.pClassData == NULL))
   {
     return USBD_FAIL;
   }
 
-  /* Wait for the previous transfer to finish before reusing the TX buffer */
-  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceHS.pClassData;
-  uint32_t start = HAL_GetTick();
-  while (hcdc->TxState != 0)
+  size_t len = strlen(str);
+  if (len == 0U) return USBD_OK;
+  if (len > APP_TX_DATA_SIZE) return USBD_FAIL;
+
+  uint16_t head = TxQueueHead;
+  uint16_t tail = TxQueueTail;
+  uint32_t used = (head >= tail) ?
+                  (uint32_t)(head - tail) :
+                  (CDC_TX_QUEUE_SIZE - (uint32_t)tail + head);
+  uint32_t freeBytes = CDC_TX_QUEUE_SIZE - 1U - used;
+  if (len > freeBytes)
   {
-    if (HAL_GetTick() - start > 50)
-    {
-      return USBD_BUSY;
-    }
+    return USBD_BUSY;
   }
 
-  size_t len = strlen(str);
-  if (len > APP_TX_DATA_SIZE)
+  for (size_t i = 0U; i < len; ++i)
   {
-    len = APP_TX_DATA_SIZE;
+    TxQueue[head] = (uint8_t)str[i];
+    head = (uint16_t)((head + 1U) % CDC_TX_QUEUE_SIZE);
   }
-  memcpy(UserTxBufferHS, str, len);
-  return CDC_Transmit_HS(UserTxBufferHS, (uint16_t)len);
+  TxQueueHead = head;
+  return USBD_OK;
 }
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
