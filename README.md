@@ -1,6 +1,6 @@
 # APPS-BSPD
 
-Firmware for AER's accelerator pedal position sensor (APPS) board. It reads two pedal sensors on an STM32F446RCT6, checks each reading against saved limits, and sets two DAC outputs. USB commands let you read the sensor values and save calibration limits.
+Firmware for AER's accelerator pedal position sensor (APPS) board. It reads two pedal sensors on an STM32F446RCT6, checks their calibrated travel and mismatch, and drives the PA7 inhibit request. USB commands report sensor state and save calibration limits.
 
 ## Board and signals
 
@@ -8,15 +8,15 @@ Firmware for AER's accelerator pedal position sensor (APPS) board. It reads two 
 | --- | --- | --- |
 | APPS1 | PC4 | ADC1 input, channel 14; Nucleo CN10 pin 34 |
 | APPS2 | PC5 | ADC1 input, channel 15; Nucleo CN10 pin 6 |
-| Brake switch (Nucleo bench) | PB0 | Active-low input, switch to GND; CN7 pin 34 |
-| Throttle/brake inhibit (Nucleo bench) | PB1 | Active-low output; CN10 pin 24 |
-| DAC1 | PA4 | Analog output |
-| DAC2 | PA5 | Analog output |
+| Analog brake reference | PA3 | ADC1 input, channel 3; brake divider is configured as 72% on the custom board |
+| APPS/brake inhibit | PA7 | Active-high means OK/enabled; LOW asserts inhibit. Board has a pull-down so Hi-Z inhibits. |
 | Console | USART2 PA2/PA3 on Nucleo VCP; USB FS CDC on custom board | Nucleo: 115200 8N1 |
 
-The project is configured for an 8 MHz crystal and a 30 MHz system clock. The APPS code assumes the input divider passes 72% of the sensor voltage. Check the schematic and measure the board before relying on these values.
+APPS1, APPS2, and brake are polled as one three-channel ADC scan on PA3/PC4/PC5. APPS divider compensation is configured as 51/100; the brake divider is 72/100. Check the schematic and measure the board before relying on these values.
 
-For the Nucleo-F446RE bench setup, APPS inputs are on the Morpho headers (PC4 at CN10 pin 34, PC5 at CN10 pin 6). Use PB0 at CN7 pin 34 for the brake switch and PB1 at CN10 pin 24 for the active-low inhibit output. The Nucleo's ST-LINK USB connector provides the console through USART2's virtual COM port (PA2/PA3), at 115200 8N1. This is separate from the custom APPS PCB's USB-device interface.
+On the custom board, the firmware uses PA3 for brake ADC. On a Nucleo-F446RE, PA3 is also USART2 RX for the ST-LINK virtual COM port, so do not use the default Nucleo UART console and brake input on PA3 simultaneously without changing the pin/console configuration. The custom board uses USB FS CDC. See [the bench guide](docs/nucleo-bench-test.md) and verify the actual board schematic before connecting sources.
+
+The clock configuration uses the 16 MHz HSI, PLLM=16, PLLN=192, PLLP=2, PLLQ=4, SYSCLK=96 MHz, AHB /2 (HCLK=48 MHz), and USB 48 MHz. APB1 is HCLK /2 and APB2 is HCLK /1.
 
 ## Build and flash
 
@@ -48,7 +48,7 @@ Open the Nucleo's ST-LINK virtual COM port at 115200 8N1, or the custom board's 
 | `HELP` | Lists the commands. |
 | `PING` | Replies `PONG`. |
 | `READ` | Prints raw ADC counts for both sensors. |
-| `STATUS` | Prints sensor readings, saved limits, fault state, and calculated DAC values. |
+| `STATUS` | Prints ADC readings, calibrated travel estimates, mismatch state, brake state, latch, and PA7 level. |
 | `GETSAVED` | Prints calibration values saved in flash. |
 | `SAVE LOWER` | Saves the current readings as the lower limits. |
 | `SAVE UPPER` | Saves the current readings as the upper limits. |
@@ -61,22 +61,21 @@ For calibration, put the pedal at its released position and send `SAVE LOWER`. M
 
 ### Firmware
 
-- [ ] Confirm the 10% sensor-difference tolerance against the applicable rules and vehicle design. It is currently a code constant, not a verified requirement.
+- [x] Set the APPS travel mismatch threshold and response delay to the 2027 rule values (>10 percentage points for >100 ms); still validate the complete vehicle response.
 - [x] Add sensor-to-sensor mismatch detection and latch the bench shutdown when disagreement is greater than 10% for more than 100 ms.
 - [ ] Confirm how open, shorted, stuck, invalid, and lost sensor signals should be detected. Add any missing checks and define the fault response.
 - [ ] Review the calibration storage approach and flash wear. The code comment notes that saving currently erases a flash sector; determine whether EEPROM emulation is suitable for expected calibration writes.
-- [ ] Confirm the DAC calculation and whether output scaling must account for any external circuit or divider. The code comment calls this out as unresolved.
 
 ### Bench and vehicle checks
 
 - [ ] Compare ADC counts and reported voltages with measured APPS voltages, including the input divider.
-- [ ] Measure both DAC outputs and compare them with the reported DAC commands across the pedal range.
+- [ ] Measure PA7 under the intended load and verify the external controller interprets the inhibit polarity correctly.
 - [ ] Record each sensor's readings at released pedal (0%) and full travel (100%); confirm the pedal returns to zero and the mechanical stop prevents overtravel.
 - [ ] Test unplugged, shorted, stuck, out-of-range, and mismatched sensor inputs. Record whether torque is removed and how long each fault takes to respond.
 - [ ] Confirm the two sensors are electrically separate and have different transfer functions.
 - [x] Implement the bench rule thresholds: brake plus more than 25% APPS latches shutdown; valid APPS below 5% clears it, regardless of brake state.
 - [ ] Verify the physical torque/shutdown response; USB messages alone do not prove that the outputs or shutdown circuit work.
-- [ ] Confirm the PCB schematic's MCU pin assignment and output polarity before moving the PB0/PB1 Nucleo bench mapping to the board.
+- [ ] Confirm the custom PCB schematic's MCU pin assignment, divider ratios, pull resistors, and inhibit output polarity against the firmware.
 
 ### Vehicle-level ownership
 
@@ -86,7 +85,7 @@ For calibration, put the pedal at its released position and send `SAVE LOWER`. M
 
 ## Code locations
 
-- `Core/Src/main.c` — sensor checks, brake/throttle latch, DAC calculation, calibration, and serial console commands.
+- `Core/Src/main.c` — ADC acquisition, sensor checks, brake/throttle latch, calibration, and serial console commands.
 - `docs/nucleo-bench-test.md` — Nucleo-F446RE wiring and APPS/brake-latch bench procedure.
 - `Core/Src/ee.c` and `Core/Src/ee_config.h` — calibration storage in flash.
 - `USB_DEVICE/` and `Middlewares/` — USB CDC support for the custom APPS board; the Nucleo bench console uses USART2 through ST-LINK VCP.

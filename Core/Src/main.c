@@ -45,7 +45,7 @@ typedef struct
 /* USER CODE BEGIN PD */
 #define ADC_MAX_COUNTS          4095
 
-/* The APPS input divider passes approximately 72% of the sensor voltage.
+/* The APPS input divider passes approximately 51% of the sensor voltage.
  * Calibration values are kept in sensor-side counts; normalize ADC readings
  * before checking ranges and computing the APPS differential. */
 #define APPS_INPUT_DIVIDER_NUM  51U
@@ -97,11 +97,8 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim4;
 
 /* USER CODE BEGIN PV */
-#define ADC_DMA_BUFFER_SAMPLES  96U
-#define ADC_DMA_HALF_SAMPLES    (ADC_DMA_BUFFER_SAMPLES / 2U)
 #define ADC_SCAN_CHANNELS       3U
 
-volatile uint16_t adc_buf[ADC_DMA_BUFFER_SAMPLES];
 volatile uint16_t apps1 = 0;
 volatile uint16_t apps2 = 0;
 volatile uint16_t brakeAdc = 0;
@@ -144,6 +141,7 @@ static uint8_t CalibrationIsValid(void);
 static void UpdateSensorRanges(void);
 static void InhibitForceLow(void);
 static uint16_t AdcToSensorCounts(uint16_t adcCounts);
+static uint8_t AcquireAdcScan(void);
 static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake,
                             uint32_t *sequence);
 static uint16_t GetThrottlePermille(uint16_t sensor1, uint16_t sensor2);
@@ -194,7 +192,42 @@ static uint16_t AdcToSensorCounts(uint16_t adcCounts)
   return (uint16_t)sensorCounts;
 }
 
-/* Read the tuple published by a completed DMA scan without an ISR interleaving. */
+/* Poll all three configured ADC ranks as one scan; failed conversions fail closed. */
+static uint8_t AcquireAdcScan(void)
+{
+  uint16_t samples[ADC_SCAN_CHANNELS];
+
+  if (HAL_ADC_Start(&hadc1) != HAL_OK)
+  {
+    goto adc_error;
+  }
+
+  for (uint32_t rank = 0U; rank < ADC_SCAN_CHANNELS; ++rank)
+  {
+    if (HAL_ADC_PollForConversion(&hadc1, 2U) != HAL_OK)
+    {
+      (void)HAL_ADC_Stop(&hadc1);
+      goto adc_error;
+    }
+    samples[rank] = (uint16_t)HAL_ADC_GetValue(&hadc1);
+  }
+
+  (void)HAL_ADC_Stop(&hadc1);
+  apps1 = samples[0];
+  apps2 = samples[1];
+  brakeAdc = samples[2];
+  adcScanSequence++;
+  return 1U;
+
+adc_error:
+  apps1 = 0U;
+  apps2 = 0U;
+  brakeAdc = 0U;
+  adcScanSequence++;
+  return 0U;
+}
+
+/* Read the most recent completed ADC scan without an ISR interleaving. */
 static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake,
                             uint32_t *sequence)
 {
@@ -227,7 +260,8 @@ static uint16_t GetSensorPermille(uint16_t sensor, uint32_t lower, uint16_t rang
 /* Read the latest samples, check both APPS channels, and update the shutdown state. */
 static void UpdateAppsAndShutdown(void)
 {
-  /* Keep one ADC snapshot so every calculation in this pass uses the same scan. */
+  /* Poll once so every calculation and status field use the same conversion scan. */
+  (void)AcquireAdcScan();
   uint16_t brakeSnapshot;
   ReadAdcSnapshot(&checkedApps1, &checkedApps2, &brakeSnapshot,
                   &checkedAdcScanSequence);
@@ -306,17 +340,29 @@ static void SendStatusLine(const char* prefix)
   uint16_t sensor2 = AdcToSensorCounts(adc2);
   int32_t measuredDiffCounts = (int32_t)sensor1 - (int32_t)sensor2;
   int32_t measuredDiffMv = (measuredDiffCounts * 3300L) / ADC_MAX_COUNTS;
+  uint16_t travel1 = GetSensorPermille(sensor1, ee.sens1Lower, sens1Range);
+  uint16_t travel2 = GetSensorPermille(sensor2, ee.sens2Lower, sens2Range);
+  uint16_t mismatchPermille = (travel1 > travel2) ?
+      (travel1 - travel2) : (travel2 - travel1);
+  uint8_t diagnosticSensorsValid =
+      (ee.sens1Lower <= sensor1) && (sensor1 <= ee.sens1Upper) &&
+      (ee.sens2Lower <= sensor2) && (sensor2 <= ee.sens2Upper);
+  const char *mismatchState = !diagnosticSensorsValid ? "N/A" :
+      (appsMismatchTiming ? (appsFault ? "FAULT" : "PENDING") : "OK");
 
   snprintf(msg, sizeof(msg),
-           "%s up %lus | ADC scan %lu | APPS: %s | Brake: %s (%u.%u%%) | APPS1: %u.%u%% | APPS2: %u.%u%% | Throttle: %u.%u%% | Inhibit: %s\r\n"
+           "%s up %lus | ADC scan %lu | APPS: %s | Travel estimate: APPS1 %u.%u%%, APPS2 %u.%u%% | Throttle estimate: %u.%u%% | Mismatch: %u.%u pp (%s) | Brake: %s (ADC %u.%u%% FS) | Latch: %s | Inhibit PA7: %s\r\n"
            "ADC pins: PC4/APPS1=%u counts (%lumV), PC5/APPS2=%u counts (%lumV), PA3/Brake=%u counts\r\n"
            "APPS sensor-side (divider compensated): APPS1=%lumV [LOW %lumV, HIGH %lumV]; APPS2=%lumV [LOW %lumV, HIGH %lumV]\r\n"
-           "APPS_DIFF measured (APPS1-APPS2): %+ldmV\r\n\r\n",
+           "Sensor voltage delta (APPS1-APPS2; not the plausibility metric): %+ldmV\r\n"
+           "Travel estimates are clamped to 0-100%; mismatch is their absolute percentage-point difference. Fault after >10.0 pp persists >100 ms. Throttle estimate is 0 on range faults; on mismatch faults it remains diagnostic. PA7 is the inhibit request output.\r\n\r\n",
            prefix, HAL_GetTick() / 1000, checkedAdcScanSequence,
            appsFault ? "FAULT" : "OK",
-           brakesPressed ? "PRESSED" : "released", brakePermille / 10U, brakePermille % 10U,
-           apps1Permille / 10U, apps1Permille % 10U, apps2Permille / 10U, apps2Permille % 10U,
+           travel1 / 10U, travel1 % 10U, travel2 / 10U, travel2 % 10U,
            throttlePermille / 10U, throttlePermille % 10U,
+           mismatchPermille / 10U, mismatchPermille % 10U, mismatchState,
+           brakesPressed ? "PRESSED" : "released", brakePermille / 10U, brakePermille % 10U,
+           throttleBrakeLatched ? "SET" : "CLEAR",
            (HAL_GPIO_ReadPin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN) == GPIO_PIN_RESET) ? "LOW" : "HIGH",
            adc1, COUNTS_TO_MV(adc1), adc2, COUNTS_TO_MV(adc2), checkedBrakeAdc,
            COUNTS_TO_MV(sensor1), COUNTS_TO_MV(ee.sens1Lower), COUNTS_TO_MV(ee.sens1Upper),
@@ -482,7 +528,6 @@ int main(void)
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
 
-  HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, ADC_DMA_BUFFER_SAMPLES);
   HAL_Delay(1000);
 
   // Load calibration from flash. Only fall back to (and write) the defaults when
@@ -607,13 +652,13 @@ static void MX_ADC1_Init(void)
   hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
   hadc1.Init.Resolution = ADC_RESOLUTION_12B;
   hadc1.Init.ScanConvMode = ENABLE;
-  hadc1.Init.ContinuousConvMode = ENABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
   hadc1.Init.DiscontinuousConvMode = DISABLE;
   hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
   hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
   hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
   hadc1.Init.NbrOfConversion = 3;
-  hadc1.Init.DMAContinuousRequests = ENABLE;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
   hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
   {
@@ -801,32 +846,6 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-static void PublishAdcScan(const volatile uint16_t *scan)
-{
-  apps1 = scan[0];
-  apps2 = scan[1];
-  brakeAdc = scan[2];
-  adcScanSequence++;
-}
-
-void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef* hadc)
-{
-  if (hadc->Instance == ADC1)
-  {
-    /* DMA is filling the second half; publish the last complete scan in half 1. */
-    PublishAdcScan(&adc_buf[ADC_DMA_HALF_SAMPLES - ADC_SCAN_CHANNELS]);
-  }
-}
-
-void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
-{
-  if (hadc->Instance == ADC1)
-  {
-    /* DMA has wrapped to half 1; publish the last complete scan in half 2. */
-    PublishAdcScan(&adc_buf[ADC_DMA_BUFFER_SAMPLES - ADC_SCAN_CHANNELS]);
-  }
-}
-
 /* USER CODE END 4 */
 
 /**
