@@ -97,13 +97,19 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim4;
 
 /* USER CODE BEGIN PV */
-volatile uint16_t adc_buf[6];   // Two scans: PC4/APPS1, PC5/APPS2, PA3/brake
+#define ADC_DMA_BUFFER_SAMPLES  96U
+#define ADC_DMA_HALF_SAMPLES    (ADC_DMA_BUFFER_SAMPLES / 2U)
+#define ADC_SCAN_CHANNELS       3U
+
+volatile uint16_t adc_buf[ADC_DMA_BUFFER_SAMPLES];
 volatile uint16_t apps1 = 0;
 volatile uint16_t apps2 = 0;
 volatile uint16_t brakeAdc = 0;
+volatile uint32_t adcScanSequence = 0U;
 uint16_t checkedApps1 = 0;
 uint16_t checkedApps2 = 0;
 uint16_t checkedBrakeAdc = 0;
+uint32_t checkedAdcScanSequence = 0U;
 
 //Emulated EEPROM
 Storage_t ee;
@@ -138,7 +144,8 @@ static uint8_t CalibrationIsValid(void);
 static void UpdateSensorRanges(void);
 static void InhibitForceLow(void);
 static uint16_t AdcToSensorCounts(uint16_t adcCounts);
-static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake);
+static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake,
+                            uint32_t *sequence);
 static uint16_t GetThrottlePermille(uint16_t sensor1, uint16_t sensor2);
 static uint16_t GetSensorPermille(uint16_t sensor, uint32_t lower, uint16_t range);
 static void UpdateAppsAndShutdown(void);
@@ -188,13 +195,15 @@ static uint16_t AdcToSensorCounts(uint16_t adcCounts)
 }
 
 /* Read the tuple published by a completed DMA scan without an ISR interleaving. */
-static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake)
+static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake,
+                            uint32_t *sequence)
 {
   uint32_t primask = __get_PRIMASK();
   __disable_irq();
   *a1 = apps1;
   *a2 = apps2;
   *brake = brakeAdc;
+  *sequence = adcScanSequence;
   if (primask == 0U) __enable_irq();
 }
 
@@ -220,7 +229,8 @@ static void UpdateAppsAndShutdown(void)
 {
   /* Keep one ADC snapshot so every calculation in this pass uses the same scan. */
   uint16_t brakeSnapshot;
-  ReadAdcSnapshot(&checkedApps1, &checkedApps2, &brakeSnapshot);
+  ReadAdcSnapshot(&checkedApps1, &checkedApps2, &brakeSnapshot,
+                  &checkedAdcScanSequence);
   checkedBrakeAdc = brakeSnapshot;
   uint16_t sensor1 = AdcToSensorCounts(checkedApps1);
   uint16_t sensor2 = AdcToSensorCounts(checkedApps2);
@@ -298,11 +308,12 @@ static void SendStatusLine(const char* prefix)
   int32_t measuredDiffMv = (measuredDiffCounts * 3300L) / ADC_MAX_COUNTS;
 
   snprintf(msg, sizeof(msg),
-           "%s up %lus | APPS: %s | Brake: %s (%u.%u%%) | APPS1: %u.%u%% | APPS2: %u.%u%% | Throttle: %u.%u%% | Inhibit: %s\r\n"
+           "%s up %lus | ADC scan %lu | APPS: %s | Brake: %s (%u.%u%%) | APPS1: %u.%u%% | APPS2: %u.%u%% | Throttle: %u.%u%% | Inhibit: %s\r\n"
            "ADC pins: PC4/APPS1=%u counts (%lumV), PC5/APPS2=%u counts (%lumV), PA3/Brake=%u counts\r\n"
            "APPS sensor-side (divider compensated): APPS1=%lumV [LOW %lumV, HIGH %lumV]; APPS2=%lumV [LOW %lumV, HIGH %lumV]\r\n"
            "APPS_DIFF measured (APPS1-APPS2): %+ldmV\r\n\r\n",
-           prefix, HAL_GetTick() / 1000, appsFault ? "FAULT" : "OK",
+           prefix, HAL_GetTick() / 1000, checkedAdcScanSequence,
+           appsFault ? "FAULT" : "OK",
            brakesPressed ? "PRESSED" : "released", brakePermille / 10U, brakePermille % 10U,
            apps1Permille / 10U, apps1Permille % 10U, apps2Permille / 10U, apps2Permille % 10U,
            throttlePermille / 10U, throttlePermille % 10U,
@@ -365,10 +376,13 @@ static void HandleConsoleCommand(const char* cmd)
     uint16_t readApps1;
     uint16_t readApps2;
     uint16_t readBrake;
-    ReadAdcSnapshot(&readApps1, &readApps2, &readBrake);
+    uint32_t readSequence;
+    ReadAdcSnapshot(&readApps1, &readApps2, &readBrake, &readSequence);
     snprintf(msg, sizeof(msg),
-             "APPS1=%u, APPS2=%u, Brake=%u | checked: [%u, %u, %u]\r\n",
+             "ADC scan %lu; APPS1=%u, APPS2=%u, Brake=%u | checked scan %lu: [%u, %u, %u]\r\n",
+             readSequence,
              readApps1, readApps2, readBrake,
+             checkedAdcScanSequence,
              checkedApps1, checkedApps2, checkedBrakeAdc);
     ConsoleSendString(msg);
   }
@@ -380,8 +394,10 @@ static void HandleConsoleCommand(const char* cmd)
     uint16_t saveApps1;
     uint16_t saveApps2;
     uint16_t saveBrake;
-    ReadAdcSnapshot(&saveApps1, &saveApps2, &saveBrake);
+    uint32_t saveSequence;
+    ReadAdcSnapshot(&saveApps1, &saveApps2, &saveBrake, &saveSequence);
     (void)saveBrake;
+    (void)saveSequence;
     Storage_t previous = ee;
     if (upper)
     {
@@ -466,7 +482,7 @@ int main(void)
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
 
-  HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, 6);
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, ADC_DMA_BUFFER_SAMPLES);
   HAL_Delay(1000);
 
   // Load calibration from flash. Only fall back to (and write) the defaults when
@@ -790,14 +806,15 @@ static void PublishAdcScan(const volatile uint16_t *scan)
   apps1 = scan[0];
   apps2 = scan[1];
   brakeAdc = scan[2];
+  adcScanSequence++;
 }
 
 void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef* hadc)
 {
   if (hadc->Instance == ADC1)
   {
-    /* DMA is filling the second half, so the first scan is stable. */
-    PublishAdcScan(&adc_buf[0]);
+    /* DMA is filling the second half; publish the last complete scan in half 1. */
+    PublishAdcScan(&adc_buf[ADC_DMA_HALF_SAMPLES - ADC_SCAN_CHANNELS]);
   }
 }
 
@@ -805,8 +822,8 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
 {
   if (hadc->Instance == ADC1)
   {
-    /* DMA has wrapped to the first half, so the second scan is stable. */
-    PublishAdcScan(&adc_buf[3]);
+    /* DMA has wrapped to half 1; publish the last complete scan in half 2. */
+    PublishAdcScan(&adc_buf[ADC_DMA_BUFFER_SAMPLES - ADC_SCAN_CHANNELS]);
   }
 }
 
