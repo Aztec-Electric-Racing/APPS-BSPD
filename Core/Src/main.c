@@ -373,10 +373,9 @@ static void SendStatusLine(const char* prefix)
 
 static void ConsoleSendString(const char* str)
 {
-  if (UsbPortOpen)
-  {
-    (void)CDC_SendString(str);
-  }
+  /* The USB host may open CDC without asserting DTR. Let CDC_SendString()
+   * decide whether the device is configured; do not silently drop replies. */
+  (void)CDC_SendString(str);
 }
 
 static void HandleConsoleInput(void)
@@ -524,7 +523,7 @@ int main(void)
   MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
   // Inhibit (PA7) is already low from MX_GPIO_Init: stay shut down until calibration is loaded
-  // Pump (PB3/TIM2_CH2) and fan (PB6/TIM4_CH1) PWM, 20 kHz / 50%
+  // Pump (PB3/TIM2_CH2) and fan (PB6/TIM4_CH1) PWM, 32 kHz / 50%
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
 
