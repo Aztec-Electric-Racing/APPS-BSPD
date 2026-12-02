@@ -23,6 +23,23 @@ uint16_t AppsLogic_Normalize(uint16_t sensor_counts, uint16_t lower,
   return NormalizeSensor(sensor_counts, lower, upper);
 }
 
+uint8_t AppsLogic_UpdateLatch(AppsLogicState *state, uint8_t sensors_valid,
+                              uint8_t apps_fault, uint8_t brake_pressed,
+                              uint16_t throttle_permille)
+{
+  if (!sensors_valid || apps_fault ||
+      (brake_pressed && (throttle_permille > APPS_LOGIC_TRIP_PERMILLE)))
+  {
+    state->shutdown_latched = 1U;
+  }
+  else if (sensors_valid && !apps_fault &&
+           (throttle_permille < APPS_LOGIC_CLEAR_PERMILLE))
+  {
+    state->shutdown_latched = 0U;
+  }
+  return state->shutdown_latched;
+}
+
 AppsLogicResult AppsLogic_Update(AppsLogicState *state,
                                  uint16_t apps1_adc,
                                  uint16_t apps2_adc,
@@ -77,18 +94,8 @@ AppsLogicResult AppsLogic_Update(AppsLogicState *state,
 
   result.apps_fault = state->apps_fault;
 
-  if (!result.sensors_valid || result.apps_fault ||
-      (result.brake_pressed &&
-       (result.throttle_permille > APPS_LOGIC_TRIP_PERMILLE)))
-  {
-    state->shutdown_latched = 1U;
-  }
-  else if (result.sensors_valid && !result.apps_fault &&
-           (result.throttle_permille < APPS_LOGIC_CLEAR_PERMILLE))
-  {
-    state->shutdown_latched = 0U;
-  }
-
+  (void)AppsLogic_UpdateLatch(state, result.sensors_valid, result.apps_fault,
+                              result.brake_pressed, result.throttle_permille);
   result.mismatch_timing = state->mismatch_timing;
   result.shutdown_latched = state->shutdown_latched;
   return result;

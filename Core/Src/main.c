@@ -361,12 +361,13 @@ static void SelfTestCsvRow(const SelfTestCase *testCase, AppsLogicState *state)
                  (r.brake_pressed == testCase->expectedBrake) &&
                  (r.shutdown_latched == testCase->expectedLatch);
   snprintf(row, sizeof(row),
-      "%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%s\r\n",
+      "%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u.%u,%u,%s\r\n",
       testCase->name, testCase->apps1, testCase->apps2, testCase->brake,
       testCase->expectedFault, r.apps_fault,
       testCase->expectedBrake, r.brake_pressed,
       testCase->expectedLatch, r.shutdown_latched,
       r.apps1_permille, r.apps2_permille, r.mismatch_permille,
+      r.mismatch_permille / 10U, r.mismatch_permille % 10U,
       r.mismatch_timing, pass ? "PASS" : "FAIL");
   ConsoleSendString(row);
 }
@@ -425,7 +426,7 @@ static void RunLogicSelfTest(void)
   uint16_t brakeLow = APPS_LOGIC_BRAKE_ENGAGED_COUNTS - 1U;
   uint16_t brakeHigh = APPS_LOGIC_BRAKE_ENGAGED_COUNTS;
 
-  ConsoleSendString("case,apps1_adc,apps2_adc,brake_adc,expected_apps_fault,actual_apps_fault,expected_brake_pressed,actual_brake_pressed,expected_latch,actual_latch,apps1_permille,apps2_permille,mismatch_permille,mismatch_timing,result\r\n");
+  ConsoleSendString("case,apps1_adc,apps2_adc,brake_adc,expected_apps_fault,actual_apps_fault,expected_brake_pressed,actual_brake_pressed,expected_latch,actual_latch,apps1_permille,apps2_permille,mismatch_permille,mismatch_percentage_points,mismatch_timing,result\r\n");
   uint8_t i = 0U;
   SelfTestSetCase(i++, "released_0pct", a1_0, a2_0, brakeLow, 0U, 0U, 0U, 0U);
   SelfTestSetCase(i++, "normal_25pct", a1_25, a2_25, brakeLow, 1U, 0U, 0U, 0U);
@@ -434,7 +435,7 @@ static void RunLogicSelfTest(void)
   SelfTestSetCase(i++, "brake_at_25pct", a1_25, a2_25, brakeHigh, 4U, 0U, 1U, 0U);
   SelfTestSetCase(i++, "brake_above_25pct", a1_26, a2_26, brakeHigh, 5U, 0U, 1U, 1U);
   SelfTestSetCase(i++, "latched_brake_released", a1_26, a2_26, brakeLow, 6U, 0U, 0U, 1U);
-  SelfTestSetCase(i++, "clear_at_5pct", a1_5, a2_5, brakeLow, 7U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "clear_at_or_above_5pct", a1_5, a2_5, brakeLow, 7U, 0U, 0U, 1U);
   SelfTestSetCase(i++, "clear_below_5pct", a1_0, a2_0, brakeLow, 8U, 0U, 0U, 0U);
   SelfTestSetCase(i++, "apps1_below_range", 0U, a2_40, brakeLow, 9U, 1U, 0U, 1U);
   SelfTestSetCase(i++, "apps1_above_range", 4095U, a2_40, brakeLow, 10U, 1U, 0U, 1U);

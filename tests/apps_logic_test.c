@@ -86,6 +86,11 @@ int main(void)
   CHECK(APPS_LOGIC_BRAKE_ENGAGED_COUNTS == 773U);
   CHECK(AppsLogic_AdcToSensorCounts(976U) == 1914U);
 
+  /* Exact policy boundary independent of ADC quantization. */
+  state.shutdown_latched = 1U;
+  CHECK(AppsLogic_UpdateLatch(&state, 1U, 0U, 0U, 50U) == 1U);
+  CHECK(AppsLogic_UpdateLatch(&state, 1U, 0U, 0U, 49U) == 0U);
+
   /* Valid released endpoints clear latch; both channels read zero travel. */
   r = Step(&state, a1_0, a2_0, brake_released, 0U);
   CHECK(r.sensors_valid && !r.apps_fault && !r.brake_pressed);

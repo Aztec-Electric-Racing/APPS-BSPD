@@ -46,6 +46,9 @@ typedef struct {
 uint16_t AppsLogic_AdcToSensorCounts(uint16_t adc_counts);
 uint16_t AppsLogic_Normalize(uint16_t sensor_counts, uint16_t lower,
                              uint16_t upper);
+uint8_t AppsLogic_UpdateLatch(AppsLogicState *state, uint8_t sensors_valid,
+                              uint8_t apps_fault, uint8_t brake_pressed,
+                              uint16_t throttle_permille);
 AppsLogicResult AppsLogic_Update(AppsLogicState *state,
                                  uint16_t apps1_adc,
                                  uint16_t apps2_adc,
