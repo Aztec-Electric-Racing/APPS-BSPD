@@ -6,6 +6,12 @@
 #define ADC_MAX_COUNTS          4095
 #define DAC_MAX_COUNTS          4095
 
+/* BRAKEREF was measured at 0.49 V released and 1.24 V engaged.
+ * Switch at their midpoint, expressed as 12-bit ADC counts at 3.3 V full scale. */
+#define BRAKE_RELEASED_MV       490U
+#define BRAKE_ENGAGED_MV        1240U
+#define BRAKE_THRESHOLD_MV      ((BRAKE_RELEASED_MV + BRAKE_ENGAGED_MV) / 2U)
+#define BRAKE_ENGAGED_COUNTS    ((BRAKE_THRESHOLD_MV * ADC_MAX_COUNTS + 1650U) / 3300U)
 
 /* Normalize each redundant sensor against its own calibrated endpoints. Use
  * the higher reading so a low-reading channel cannot mask a high throttle. */
@@ -94,4 +100,11 @@ uint8_t NextThrottleBrakeLatch(uint8_t currentlyLatched,
         return 0U;
     }
     return currentlyLatched;
+}
+
+uint8_t BrakeIsPressed(uint16_t rawBrakes) {
+    if (rawBrakes >= BRAKE_ENGAGED_COUNTS) {
+        return 1U;
+    }
+    return 0U;
 }

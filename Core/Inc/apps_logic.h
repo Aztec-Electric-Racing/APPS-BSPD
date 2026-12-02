@@ -50,6 +50,6 @@ uint8_t NextThrottleBrakeLatch(uint8_t currentlyLatched,
                                uint16_t throttlePermille);
 
 
-
+uint8_t BrakeIsPressed(uint16_t rawBrakes);
 
 #endif //APPS_BSPD_APPS_LOGIC_H

@@ -94,6 +94,17 @@ target_include_directories(test_throttle_brake_latch PRIVATE
 
 enable_testing()
 
+add_executable(test_brake_pressed
+        unit/test_brake_pressed.c
+        ../Core/Src/apps_logic.c
+        unity/src/unity.c
+)
+
+target_include_directories(test_brake_pressed PRIVATE
+        ../Core/Inc
+        unity/src
+)
+
 add_test(
         NAME ADC_Conversion
         COMMAND test_adc_conversion
@@ -132,4 +143,9 @@ add_test(
 add_test(
         NAME Throttle_Brake_Latch
         COMMAND test_throttle_brake_latch
+)
+
+add_test(
+        NAME Brake_Pressed
+        COMMAND test_brake_pressed
 )
