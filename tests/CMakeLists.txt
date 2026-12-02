@@ -105,6 +105,19 @@ target_include_directories(test_brake_pressed PRIVATE
         unity/src
 )
 
+add_executable(test_apps_pipeline
+        integration/test_apps_pipeline.c
+        ../Core/Src/apps_pipeline.c
+        ../Core/Src/apps_logic.c
+        ../Core/Src/apps_conversion.c
+        unity/src/unity.c
+)
+
+target_include_directories(test_apps_pipeline PRIVATE
+        ../Core/Inc
+        unity/src
+)
+
 add_test(
         NAME ADC_Conversion
         COMMAND test_adc_conversion
@@ -148,4 +161,9 @@ add_test(
 add_test(
         NAME Brake_Pressed
         COMMAND test_brake_pressed
+)
+
+add_test(
+        NAME Apps_Pipeline_Integration
+        COMMAND test_apps_pipeline
 )

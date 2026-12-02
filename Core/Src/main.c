@@ -21,6 +21,7 @@
 #include "usb_device.h"
 #include "apps_conversion.h"
 #include "apps_logic.h"
+#include "apps_pipeline.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -107,7 +108,7 @@ uint16_t throttlePermille = 0;
 uint16_t apps1Permille = 0;
 uint16_t apps2Permille = 0;
 uint16_t brakePermille = 0;
-static MismatchTimer_t appsMismatchTimer = {0U, 0U};
+static AppsState_t appsState;   /* mismatch timer + throttle/brake latch, owned by AppsProcess() */
 static uint8_t uartRxByte;
 static char uartCommandBuffer[UART_COMMAND_BUFFER_SIZE];
 static uint16_t uartCommandLength = 0U;
@@ -126,7 +127,6 @@ static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static void LoadDefaultCalibration(void);
 static void UpdateSensorRanges(void);
-static void UpdateThrottleBrakeLatch(uint8_t sensorsValid);
 static void HandleConsoleCommand(const char* cmd);
 static void SendStatusLine(const char* prefix);
 static void ConsoleSendString(const char* str);
@@ -155,20 +155,6 @@ static void UpdateSensorRanges(void)
  *
  */
 
-
-static void UpdateThrottleBrakeLatch(uint8_t sensorsValid)
-{
-  uint16_t brake = brakeAdc;
-  brakesPressed = BrakeIsPressed(brake);
-  brakePermille = (uint16_t)(((uint32_t)brake * 1000U) / ADC_MAX_COUNTS);
-
-  throttleBrakeLatched = NextThrottleBrakeLatch(throttleBrakeLatched, sensorsValid, appsFault,
-                                                brakesPressed, throttlePermille);
-
-  /* A bad APPS reading also forces the bench inhibit low. */
-  HAL_GPIO_WritePin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN,
-                    (sensorsValid && !throttleBrakeLatched) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-}
 
 static void SendStatusLine(const char* prefix)
 {
@@ -387,6 +373,7 @@ int main(void)
    * and it seemed as if there was a way to write to flash as long as it was empty. Just have a bunch of
    * indexed entries in the sector and only erase it and rewrite once it is full. Use the highest indexed value.
    * Currently the EEPROM has to erase every time we write I believe even though we only use a small amount of the sector most likely */
+  AppsStateInit(&appsState);   // power-up: latched (output inhibited) until the throttle is seen released
   uint32_t lastHeartbeat = HAL_GetTick();
   /* USER CODE END 2 */
 
@@ -402,51 +389,39 @@ int main(void)
     uint16_t rawS2 = apps2;
     checkedApps1 = rawS1;
     checkedApps2 = rawS2;
-    uint16_t s1 = AdcToSensorCounts(rawS1);
-    uint16_t s2 = AdcToSensorCounts(rawS2);
 
-    //Math section
-    /*Make sure that the sensors going into the mcu are correct values, shutdown otherwise
-     *
-     * Also for the DAC math I need to account for the voltage divider on the adc and reverse it for the DAC output. It shouldn't be
-     * that high so reversing it should be fine*/
+    // All of the decision-making lives in AppsProcess() (Core/Src/apps_pipeline.c):
+    // sensor conversion, range validation, permille, APPS mismatch timer, the
+    // throttle/brake latch and the DAC values. The integration tests in
+    // tests/integration run exactly this function, so this loop only moves data
+    // between the hardware and AppsProcess().
+    //
+    // For the DAC math the voltage divider on the ADC is reversed so the
+    // outputs match what the sensors originally produced.
+    AppsCalibration_t cal = {
+      .sens1Lower = ee.sens1Lower, .sens1Upper = ee.sens1Upper,
+      .sens2Lower = ee.sens2Lower, .sens2Upper = ee.sens2Upper
+    };
+    AppsInputs_t in = {
+      .apps1Adc = rawS1, .apps2Adc = rawS2, .brakeAdc = brakeAdc, .nowMs = HAL_GetTick()
+    };
+    AppsOutputs_t out;
+    AppsProcess(&cal, &appsState, &in, &out);
 
-    /*
-     *
-     *
-     *    RANGE VALIDATION
-     *    CHECKS SENSOR LIMITS
-     *
-     *
-     */
+    // Copy the results into the globals the STATUS/heartbeat output reads.
+    apps1Permille = out.apps1Permille;
+    apps2Permille = out.apps2Permille;
+    throttlePermille = out.throttlePermille;
+    appsFault = out.appsFault;
+    brakesPressed = out.brakesPressed;
+    brakePermille = out.brakePermille;
+    throttleBrakeLatched = out.throttleBrakeLatched;
+    dac1Out = out.dac1Out;
+    dac2Out = out.dac2Out;
 
-
-    uint8_t sensorsValid = AreSensorsValid(s1, s2,
-                                           ee.sens1Lower, ee.sens1Upper,
-                                           ee.sens2Lower, ee.sens2Upper);
-    if (sensorsValid)
-    {
-      apps1Permille = GetSensorPermille(s1, ee.sens1Lower, sens1Range);
-      apps2Permille = GetSensorPermille(s2, ee.sens2Lower, sens2Range);
-      throttlePermille = GetThrottlePermille(s1, s2, ee.sens1Lower, sens1Range, ee.sens2Lower, sens2Range);
-      appsFault = UpdateMismatchFault(&appsMismatchTimer, apps1Permille, apps2Permille, HAL_GetTick()); // fault management
-      int32_t offset = abs((int32_t)ee.sens1Lower - (int32_t)ee.sens2Lower);
-      int32_t tolerance = (int32_t)(sens1Range * SENS_ACCEPTABLE_DIFF);
-      dac1Out = ClampDac(offset + tolerance);
-      dac2Out = ClampDac(offset - tolerance);
-    }
-    else
-    {
-      throttlePermille = 0U;
-      apps1Permille = 0U;
-      apps2Permille = 0U;
-      MismatchTimerReset(&appsMismatchTimer);
-      // Out of range: drive both outputs to 0 V (DAC counts 0-4095 map to 0-3.3 V)
-      dac1Out = 0;
-      dac2Out = 0;
-      appsFault = 1;
-    }
-    UpdateThrottleBrakeLatch(sensorsValid); // fault management
+    // A bad APPS reading also forces the bench inhibit low.
+    HAL_GPIO_WritePin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN,
+                      out.inhibitHigh ? GPIO_PIN_SET : GPIO_PIN_RESET);
     HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, dac1Out); //PA4
     HAL_DAC_SetValue(&hdac, DAC_CHANNEL_2, DAC_ALIGN_12B_R, dac2Out); //PA5
 
