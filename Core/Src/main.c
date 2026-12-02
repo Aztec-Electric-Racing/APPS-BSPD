@@ -27,6 +27,7 @@
 #include <string.h>
 #include "ee.h"
 #include "usbd_cdc_if.h"
+#include "apps_logic.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -43,42 +44,16 @@ typedef struct
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define ADC_MAX_COUNTS          4095
-
-/* The APPS input divider passes approximately 51% of the sensor voltage.
- * Calibration values are kept in sensor-side counts; normalize ADC readings
- * before checking ranges and computing the APPS differential. */
-#define APPS_INPUT_DIVIDER_NUM  51U
-#define APPS_INPUT_DIVIDER_DEN  100U
-
-/* Allowed APPS1/APPS2 disagreement as a fraction of pedal travel (FSAE: 10%) */
-#define SENS_ACCEPTABLE_DIFF    0.10f
-#define APPS_MISMATCH_TIME_MS   100U
+#define ADC_MAX_COUNTS          APPS_LOGIC_ADC_MAX_COUNTS
 
 /* How often the console heartbeat line is printed when enabled */
 #define HEARTBEAT_PERIOD_MS     1000
-
-/* BRAKEREF is divided before reaching the ADC. Switch at the sensor-side
- * midpoint, then convert through the divider to 12-bit ADC counts. */
-#define BRAKE_DIVIDER_NUM          72U
-#define BRAKE_DIVIDER_DEN          100U
-
-#define BRAKE_RELEASED_MV          490U
-#define BRAKE_ENGAGED_MV           1240U
-#define BRAKE_THRESHOLD_SENSOR_MV  ((BRAKE_RELEASED_MV + BRAKE_ENGAGED_MV) / 2U)
-
-#define BRAKE_THRESHOLD_ADC_MV \
-    ((BRAKE_THRESHOLD_SENSOR_MV * BRAKE_DIVIDER_NUM + \
-      (BRAKE_DIVIDER_DEN / 2U)) / BRAKE_DIVIDER_DEN)
-
-#define BRAKE_ENGAGED_COUNTS \
-    ((BRAKE_THRESHOLD_ADC_MV * ADC_MAX_COUNTS + 1650U) / 3300U)
 /* PA7 (APPS/BC_Fail) is the throttle/brake inhibit output: HIGH = OK/enabled, LOW = inhibit.
- * The board has a 10k pull-down (R3), so a Hi-Z pin also inhibits. PB1/PB5 are fan/pump PWM. */
+ * The board has a 10k pull-down (R3), so a Hi-Z pin also inhibits. PB3/PB6 are fan/pump PWM. */
 #define INHIBIT_GPIO_PORT       GPIOA
 #define INHIBIT_GPIO_PIN        GPIO_PIN_7
-#define APPS_TRIP_PERMILLE      250U  /* Trip only above 25.0% travel. */
-#define APPS_CLEAR_PERMILLE     50U   /* Clear only below 5.0% travel. */
+#define APPS_TRIP_PERMILLE      APPS_LOGIC_TRIP_PERMILLE
+#define APPS_CLEAR_PERMILLE     APPS_LOGIC_CLEAR_PERMILLE
 
 /* Converts ADC counts to millivolts at the MCU pin (before any external divider) */
 #define COUNTS_TO_MV(c)         ((uint32_t)(c) * 3300U / 4095U)
@@ -122,8 +97,7 @@ uint16_t throttlePermille = 0;
 uint16_t apps1Permille = 0;
 uint16_t apps2Permille = 0;
 uint16_t brakePermille = 0;
-static uint8_t appsMismatchTiming = 0U;
-static uint32_t appsMismatchStartTick = 0U;
+static AppsLogicState appsLogicState = {0U, 1U, 0U, 1U};
 
 uint8_t heartbeatEnabled = 0;
 /* USER CODE END PV */
@@ -144,12 +118,11 @@ static uint16_t AdcToSensorCounts(uint16_t adcCounts);
 static uint8_t AcquireAdcScan(void);
 static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake,
                             uint32_t *sequence);
-static uint16_t GetThrottlePermille(uint16_t sensor1, uint16_t sensor2);
 static uint16_t GetSensorPermille(uint16_t sensor, uint32_t lower, uint16_t range);
 static void UpdateAppsAndShutdown(void);
-static void UpdateThrottleBrakeLatch(uint8_t sensorsValid, uint16_t brake);
 static void HandleConsoleCommand(const char* cmd);
 static void SendStatusLine(const char* prefix);
+static void RunLogicSelfTest(void);
 static void ConsoleSendString(const char* str);
 static void HandleConsoleInput(void);
 /* USER CODE END PFP */
@@ -185,11 +158,7 @@ static void InhibitForceLow(void)
 
 static uint16_t AdcToSensorCounts(uint16_t adcCounts)
 {
-  uint32_t sensorCounts = ((uint32_t)adcCounts * APPS_INPUT_DIVIDER_DEN +
-                           (APPS_INPUT_DIVIDER_NUM / 2U)) /
-                          APPS_INPUT_DIVIDER_NUM;
-  if (sensorCounts > ADC_MAX_COUNTS) sensorCounts = ADC_MAX_COUNTS;
-  return (uint16_t)sensorCounts;
+  return AppsLogic_AdcToSensorCounts(adcCounts);
 }
 
 /* Poll all three configured ADC ranks as one scan; failed conversions fail closed. */
@@ -240,21 +209,11 @@ static void ReadAdcSnapshot(uint16_t *a1, uint16_t *a2, uint16_t *brake,
   if (primask == 0U) __enable_irq();
 }
 
-/* Normalize each redundant sensor against its own calibrated endpoints. Use
- * the higher reading so a low-reading channel cannot mask a high throttle. */
-static uint16_t GetThrottlePermille(uint16_t sensor1, uint16_t sensor2)
-{
-  uint32_t p1 = GetSensorPermille(sensor1, ee.sens1Lower, sens1Range);
-  uint32_t p2 = GetSensorPermille(sensor2, ee.sens2Lower, sens2Range);
-  uint32_t higher = (p1 > p2) ? p1 : p2;
-  return (uint16_t)((higher > 1000U) ? 1000U : higher);
-}
-
 static uint16_t GetSensorPermille(uint16_t sensor, uint32_t lower, uint16_t range)
 {
-  if ((range == 0U) || (sensor <= lower)) return 0U;
-  uint32_t permille = ((uint32_t)(sensor - lower) * 1000U) / range;
-  return (uint16_t)((permille > 1000U) ? 1000U : permille);
+  uint32_t upper = lower + range;
+  if (upper > ADC_MAX_COUNTS) upper = ADC_MAX_COUNTS;
+  return AppsLogic_Normalize(sensor, (uint16_t)lower, (uint16_t)upper);
 }
 
 /* Read the latest samples, check both APPS channels, and update the shutdown state. */
@@ -266,69 +225,21 @@ static void UpdateAppsAndShutdown(void)
   ReadAdcSnapshot(&checkedApps1, &checkedApps2, &brakeSnapshot,
                   &checkedAdcScanSequence);
   checkedBrakeAdc = brakeSnapshot;
-  uint16_t sensor1 = AdcToSensorCounts(checkedApps1);
-  uint16_t sensor2 = AdcToSensorCounts(checkedApps2);
-  uint8_t sensorsValid =
-      (ee.sens1Lower <= sensor1) && (sensor1 <= ee.sens1Upper) &&
-      (ee.sens2Lower <= sensor2) && (sensor2 <= ee.sens2Upper);
-
-  if (!sensorsValid)
-  {
-    apps1Permille = 0U;
-    apps2Permille = 0U;
-    throttlePermille = 0U;
-    appsMismatchTiming = 0U;
-    appsFault = 1U;
-  }
-  else
-  {
-    apps1Permille = GetSensorPermille(sensor1, ee.sens1Lower, sens1Range);
-    apps2Permille = GetSensorPermille(sensor2, ee.sens2Lower, sens2Range);
-    throttlePermille = GetThrottlePermille(sensor1, sensor2);
-
-    /* A mismatch is a difference greater than 10% pedal travel for >100 ms. */
-    uint16_t difference = (apps1Permille > apps2Permille) ?
-                          (apps1Permille - apps2Permille) :
-                          (apps2Permille - apps1Permille);
-    if (difference > (uint16_t)(SENS_ACCEPTABLE_DIFF * 1000.0f))
-    {
-      if (!appsMismatchTiming)
-      {
-        appsMismatchTiming = 1U;
-        appsMismatchStartTick = HAL_GetTick();
-      }
-      appsFault = (HAL_GetTick() - appsMismatchStartTick) > APPS_MISMATCH_TIME_MS;
-    }
-    else
-    {
-      appsMismatchTiming = 0U;
-      appsFault = 0U;
-    }
-  }
-
-  UpdateThrottleBrakeLatch(sensorsValid, brakeSnapshot);
-}
-
-static void UpdateThrottleBrakeLatch(uint8_t sensorsValid, uint16_t brake)
-{
-  brakesPressed = (brake >= BRAKE_ENGAGED_COUNTS);
-  brakePermille = (uint16_t)(((uint32_t)brake * 1000U) / ADC_MAX_COUNTS);
-
-  /* Any APPS failure shuts down immediately. Brake plus >25% also latches. */
-  if (!sensorsValid || appsFault ||
-      (brakesPressed && (throttlePermille > APPS_TRIP_PERMILLE)))
-  {
-    throttleBrakeLatched = 1U;
-  }
-  /* Brake state does not matter when clearing: APPS must be below 5%. */
-  else if (sensorsValid && !appsFault && (throttlePermille < APPS_CLEAR_PERMILLE))
-  {
-    throttleBrakeLatched = 0U;
-  }
+  AppsLogicResult result = AppsLogic_Update(
+      &appsLogicState, checkedApps1, checkedApps2, brakeSnapshot,
+      (uint16_t)ee.sens1Lower, (uint16_t)ee.sens1Upper,
+      (uint16_t)ee.sens2Lower, (uint16_t)ee.sens2Upper, HAL_GetTick());
+  appsFault = result.apps_fault;
+  brakesPressed = result.brake_pressed;
+  throttleBrakeLatched = result.shutdown_latched;
+  apps1Permille = result.apps1_permille;
+  apps2Permille = result.apps2_permille;
+  throttlePermille = result.throttle_permille;
+  brakePermille = result.brake_permille;
 
   /* PA7: low means the shutdown request is active. */
   HAL_GPIO_WritePin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN,
-                    (sensorsValid && !throttleBrakeLatched) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                    (result.sensors_valid && !throttleBrakeLatched) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
 static void SendStatusLine(const char* prefix)
@@ -348,14 +259,17 @@ static void SendStatusLine(const char* prefix)
       (ee.sens1Lower <= sensor1) && (sensor1 <= ee.sens1Upper) &&
       (ee.sens2Lower <= sensor2) && (sensor2 <= ee.sens2Upper);
   const char *mismatchState = !diagnosticSensorsValid ? "N/A" :
-      (appsMismatchTiming ? (appsFault ? "FAULT" : "PENDING") : "OK");
+      (appsLogicState.mismatch_timing ? (appsFault ? "FAULT" : "PENDING") : "OK");
+  const char *inhibitRequest = (diagnosticSensorsValid && !throttleBrakeLatched) ?
+      "RELEASED" : "ASSERTED";
+  const char *pa7Read = (HAL_GPIO_ReadPin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN) == GPIO_PIN_SET) ?
+      "HIGH" : "LOW";
 
   snprintf(msg, sizeof(msg),
-           "%s up %lus | ADC scan %lu | APPS: %s | Travel estimate: APPS1 %u.%u%%, APPS2 %u.%u%% | Throttle estimate: %u.%u%% | Mismatch: %u.%u pp (%s) | Brake: %s (ADC %u.%u%% FS) | Latch: %s | Inhibit PA7: %s\r\n"
+           "%s up %lus | ADC scan %lu | APPS: %s | Travel estimate: APPS1 %u.%u%%, APPS2 %u.%u%% | Throttle estimate: %u.%u%% | Mismatch: %u.%u pp (%s) | Brake: %s (ADC %u.%u%% FS) | Latch: %s | Inhibit request: %s | PA7 read: %s\r\n"
            "ADC pins: PC4/APPS1=%u counts (%lumV), PC5/APPS2=%u counts (%lumV), PA3/Brake=%u counts\r\n"
            "APPS sensor-side (divider compensated): APPS1=%lumV [LOW %lumV, HIGH %lumV]; APPS2=%lumV [LOW %lumV, HIGH %lumV]\r\n"
-           "Sensor voltage delta (APPS1-APPS2; not the plausibility metric): %+ldmV\r\n"
-           "Travel estimates are clamped to 0-100%; mismatch is their absolute percentage-point difference. Fault after >10.0 pp persists >100 ms. Throttle estimate is 0 on range faults; on mismatch faults it remains diagnostic. PA7 is the inhibit request output.\r\n\r\n",
+           "Sensor voltage delta (APPS1-APPS2; not the plausibility metric): %+ldmV\r\n\r\n",
            prefix, HAL_GetTick() / 1000, checkedAdcScanSequence,
            appsFault ? "FAULT" : "OK",
            travel1 / 10U, travel1 % 10U, travel2 / 10U, travel2 % 10U,
@@ -363,7 +277,7 @@ static void SendStatusLine(const char* prefix)
            mismatchPermille / 10U, mismatchPermille % 10U, mismatchState,
            brakesPressed ? "PRESSED" : "released", brakePermille / 10U, brakePermille % 10U,
            throttleBrakeLatched ? "SET" : "CLEAR",
-           (HAL_GPIO_ReadPin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN) == GPIO_PIN_RESET) ? "LOW" : "HIGH",
+           inhibitRequest, pa7Read,
            adc1, COUNTS_TO_MV(adc1), adc2, COUNTS_TO_MV(adc2), checkedBrakeAdc,
            COUNTS_TO_MV(sensor1), COUNTS_TO_MV(ee.sens1Lower), COUNTS_TO_MV(ee.sens1Upper),
            COUNTS_TO_MV(sensor2), COUNTS_TO_MV(ee.sens2Lower), COUNTS_TO_MV(ee.sens2Upper),
@@ -376,6 +290,127 @@ static void ConsoleSendString(const char* str)
   /* The USB host may open CDC without asserting DTR. Let CDC_SendString()
    * decide whether the device is configured; do not silently drop replies. */
   (void)CDC_SendString(str);
+}
+
+static uint16_t SelfTestAdcAtTravel(uint16_t lower, uint16_t upper,
+                                    uint16_t targetPermille)
+{
+  uint16_t bestAdc = 0U;
+  uint16_t bestError = UINT16_MAX;
+  for (uint32_t adc = 0U; adc <= ADC_MAX_COUNTS; ++adc)
+  {
+    uint16_t sensor = AdcToSensorCounts((uint16_t)adc);
+    if ((sensor < lower) || (sensor > upper)) continue;
+    uint16_t travel = AppsLogic_Normalize(sensor, lower, upper);
+    uint16_t error = (travel > targetPermille) ?
+                     (travel - targetPermille) : (targetPermille - travel);
+    if (error < bestError)
+    {
+      bestError = error;
+      bestAdc = (uint16_t)adc;
+      if (error == 0U) break;
+    }
+  }
+  return bestAdc;
+}
+
+static uint16_t SelfTestAdcAtOrAboveTravel(uint16_t lower, uint16_t upper,
+                                           uint16_t targetPermille)
+{
+  for (uint32_t adc = 0U; adc <= ADC_MAX_COUNTS; ++adc)
+  {
+    uint16_t sensor = AdcToSensorCounts((uint16_t)adc);
+    if ((sensor >= lower) && (sensor <= upper) &&
+        (AppsLogic_Normalize(sensor, lower, upper) >= targetPermille))
+      return (uint16_t)adc;
+  }
+  return ADC_MAX_COUNTS;
+}
+
+static void SelfTestCsvRow(const char *name, AppsLogicState *state,
+                           uint16_t a1, uint16_t a2, uint16_t brake,
+                           uint32_t tick, uint8_t expectedFault,
+                           uint8_t expectedBrake, uint8_t expectedLatch)
+{
+  char row[192];
+  AppsLogicResult r = AppsLogic_Update(
+      state, a1, a2, brake,
+      (uint16_t)ee.sens1Lower, (uint16_t)ee.sens1Upper,
+      (uint16_t)ee.sens2Lower, (uint16_t)ee.sens2Upper, tick);
+  uint8_t pass = (r.apps_fault == expectedFault) &&
+                 (r.brake_pressed == expectedBrake) &&
+                 (r.shutdown_latched == expectedLatch);
+  snprintf(row, sizeof(row),
+      "%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%s\r\n",
+      name, a1, a2, brake, expectedFault, r.apps_fault,
+      expectedBrake, r.brake_pressed, expectedLatch, r.shutdown_latched,
+      r.apps1_permille, r.apps2_permille, r.mismatch_permille,
+      r.mismatch_timing, pass ? "PASS" : "FAIL");
+  ConsoleSendString(row);
+}
+
+/* Runs only against a private logic state and never writes the real PA7 output. */
+static void RunLogicSelfTest(void)
+{
+  AppsLogicState state = {0U, 0U, 0U, 1U};
+  uint16_t a1_0 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                      (uint16_t)ee.sens1Upper, 0U);
+  uint16_t a2_0 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                      (uint16_t)ee.sens2Upper, 0U);
+  uint16_t a1_5 = SelfTestAdcAtOrAboveTravel((uint16_t)ee.sens1Lower,
+                                             (uint16_t)ee.sens1Upper, 50U);
+  uint16_t a2_5 = SelfTestAdcAtOrAboveTravel((uint16_t)ee.sens2Lower,
+                                             (uint16_t)ee.sens2Upper, 50U);
+  uint16_t a1_100 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                        (uint16_t)ee.sens1Upper, 1000U);
+  uint16_t a2_100 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                        (uint16_t)ee.sens2Upper, 1000U);
+  uint16_t a1_24 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                       (uint16_t)ee.sens1Upper, 240U);
+  uint16_t a2_24 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                       (uint16_t)ee.sens2Upper, 240U);
+  uint16_t a1_25 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                       (uint16_t)ee.sens1Upper, 250U);
+  uint16_t a2_25 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                       (uint16_t)ee.sens2Upper, 250U);
+  uint16_t a1_26 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                       (uint16_t)ee.sens1Upper, 260U);
+  uint16_t a2_26 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                       (uint16_t)ee.sens2Upper, 260U);
+  uint16_t a1_40 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                       (uint16_t)ee.sens1Upper, 400U);
+  uint16_t a2_40 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                       (uint16_t)ee.sens2Upper, 400U);
+  uint16_t a2_55 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                       (uint16_t)ee.sens2Upper, 550U);
+  uint16_t brakeLow = APPS_LOGIC_BRAKE_ENGAGED_COUNTS - 1U;
+  uint16_t brakeHigh = APPS_LOGIC_BRAKE_ENGAGED_COUNTS;
+
+  ConsoleSendString("case,apps1_adc,apps2_adc,brake_adc,expected_apps_fault,actual_apps_fault,expected_brake_pressed,actual_brake_pressed,expected_latch,actual_latch,apps1_permille,apps2_permille,mismatch_permille,mismatch_timing,result\r\n");
+  SelfTestCsvRow("released_0pct", &state, a1_0, a2_0, brakeLow, 0U, 0U, 0U, 0U);
+  SelfTestCsvRow("normal_25pct", &state, a1_25, a2_25, brakeLow, 1U, 0U, 0U, 0U);
+  SelfTestCsvRow("full_travel_no_brake", &state, a1_100, a2_100, brakeLow, 2U, 0U, 0U, 0U);
+  SelfTestCsvRow("brake_at_24pct", &state, a1_24, a2_24, brakeHigh, 3U, 0U, 1U, 0U);
+  SelfTestCsvRow("brake_at_25pct", &state, a1_25, a2_25, brakeHigh, 4U, 0U, 1U, 0U);
+  SelfTestCsvRow("brake_above_25pct", &state, a1_26, a2_26, brakeHigh, 5U, 0U, 1U, 1U);
+  SelfTestCsvRow("latched_brake_released", &state, a1_26, a2_26, brakeLow, 6U, 0U, 0U, 1U);
+  SelfTestCsvRow("clear_at_5pct", &state, a1_5, a2_5, brakeLow, 7U, 0U, 0U, 1U);
+  SelfTestCsvRow("clear_below_5pct", &state, a1_0, a2_0, brakeLow, 8U, 0U, 0U, 0U);
+  SelfTestCsvRow("apps1_below_range", &state, 0U, a2_40, brakeLow, 9U, 1U, 0U, 1U);
+  SelfTestCsvRow("apps1_above_range", &state, 4095U, a2_40, brakeLow, 10U, 1U, 0U, 1U);
+  SelfTestCsvRow("apps2_below_range", &state, a1_40, 0U, brakeLow, 11U, 1U, 0U, 1U);
+  SelfTestCsvRow("apps2_above_range", &state, a1_40, 4095U, brakeLow, 12U, 1U, 0U, 1U);
+  SelfTestCsvRow("recover_to_agreement", &state, a1_0, a2_0, brakeLow, 13U, 0U, 0U, 0U);
+  SelfTestCsvRow("mismatch_pending_0ms", &state, a1_40, a2_55, brakeLow, 1000U, 0U, 0U, 0U);
+  SelfTestCsvRow("mismatch_pending_100ms", &state, a1_40, a2_55, brakeLow, 1100U, 0U, 0U, 0U);
+  SelfTestCsvRow("mismatch_fault_101ms", &state, a1_40, a2_55, brakeLow, 1101U, 1U, 0U, 1U);
+  SelfTestCsvRow("short_mismatch_start", &state, a1_0, a2_0, brakeLow, 2000U, 0U, 0U, 0U);
+  SelfTestCsvRow("short_mismatch_pending", &state, a1_40, a2_55, brakeLow, 2010U, 0U, 0U, 0U);
+  SelfTestCsvRow("short_mismatch_resolved", &state, a1_40, a2_40, brakeLow, 2050U, 0U, 0U, 0U);
+  SelfTestCsvRow("brake_just_below_threshold", &state, a1_0, a2_0,
+                 brakeLow, 2051U, 0U, 0U, 0U);
+  SelfTestCsvRow("brake_at_threshold", &state, a1_0, a2_0,
+                 brakeHigh, 2052U, 0U, 1U, 0U);
 }
 
 static void HandleConsoleInput(void)
@@ -397,6 +432,7 @@ static void HandleConsoleCommand(const char* cmd)
                    "  PING            Reply PONG\r\n"
                    "  READ            Raw ADC counts for APPS1/APPS2\r\n"
                    "  STATUS          APPS, brake, throttle-latch, and limits\r\n"
+                   "  SELFTEST        Simulated logic checks; CSV results over USB\r\n"
                    "  GETSAVED        Show saved calibration\r\n"
                    "  SAVE LOWER      Save current pedal position as lower limit\r\n"
                    "  SAVE UPPER      Save current pedal position as upper limit\r\n"
@@ -415,6 +451,10 @@ static void HandleConsoleCommand(const char* cmd)
   else if (strcmp(cmd, "PING") == 0)
   {
     ConsoleSendString("PONG\r\n");
+  }
+  else if (strcmp(cmd, "SELFTEST") == 0)
+  {
+    RunLogicSelfTest();
   }
   else if (strcmp(cmd, "READ") == 0)
   {

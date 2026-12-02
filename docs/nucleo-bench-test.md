@@ -9,7 +9,7 @@ This guide describes the current firmware logic on the custom board. It is a low
 - **ADC pin counts and mV** are the current measured values at the MCU pins. APPS inputs are PC4/APPS1 and PC5/APPS2; brake is PA3.
 - **Travel estimate** is each channel normalized against its own saved `SAVE LOWER` / `SAVE UPPER` calibration and clamped to 0–100%. `Throttle estimate` is the higher normalized channel. It is diagnostic telemetry, not a motor torque command. It is 0 on range faults, while a mismatch fault retains the measured estimate. Use ADC counts/mV to see the actual input.
 - **Mismatch** is the absolute difference between the two calibrated travel percentages, in percentage points, followed by `OK`, `PENDING`, `FAULT`, or `N/A`. It is the APPS plausibility comparison. `PENDING` means the difference exceeds 10 percentage points but has not yet lasted over 100 ms. The separate sensor-voltage delta is diagnostic only; its normal value is nonzero even when the travel percentages agree.
-- **Latch** is the firmware shutdown latch state. `Inhibit PA7` is the logic level the firmware reads/drives at PA7: HIGH releases the inhibit and LOW asserts it. Measure PA7 with a high-impedance meter to confirm the electrical level. A measured 1.3 V is not a valid logic HIGH and points to the output circuit, loading, wiring, or measurement point even if the serial field says HIGH.
+- **Latch** is the firmware shutdown latch state. `Inhibit request: ASSERTED` means the firmware requests inhibit and should drive PA7 low; `RELEASED` means it requests normal operation and should drive PA7 high. `PA7 read` is the MCU's sampled digital input level at that pin, shown separately so a loaded or unexpected pin voltage is visible.
 - **Brake ADC %FS** is the brake ADC reading as a percentage of full ADC scale. It is not brake pedal travel. `PRESSED` is determined by the configured threshold.
 
 The `Unknown command` response means the firmware received a non-empty line that is not a supported command. Send one command followed by Enter; use `HELP` for the list. USB CDC is a byte stream, so a host may split or combine receive chunks; line endings delimit commands and output records.
@@ -61,13 +61,13 @@ Start tests from a known clear state unless the row says otherwise. Keep APPS ch
 | Clear after trip | Both APPS below 5%, valid and agreeing; brake either state | Latch clears; PA7 HIGH |
 | Brake threshold | Sweep PA3 around computed midpoint | `released` below threshold; `PRESSED` at or above threshold |
 
-`APPS: OK` describes current sensor range/mismatch health; it does not mean the latch is clear. A prior APPS or brake trip can leave `Latch: SET` and `Inhibit PA7: LOW` after the APPS fault has recovered. The latch clears only below 5% with valid, agreeing sensors.
+`APPS: OK` describes current sensor range/mismatch health; it does not mean the latch is clear. A prior APPS or brake trip can leave `Latch: SET` and `Inhibit request: ASSERTED` after the APPS fault has recovered. The latch clears only below 5% with valid, agreeing sensors.
 
 ## Reading the supplied log/table
 
 At the start of the supplied log, counts 1410 and 992 correspond to about 1.136 V and 0.799 V at the MCU pins, or about 2.23 V and 1.57 V after nominal divider compensation. The saved highs shown there were 2.208 V and 1.554 V, so both readings are just above the saved upper endpoints; `APPS: FAULT` is expected until calibration endpoints match the actual input values. The later counts around 1155 and 796 are within the saved ranges and produce about 41.5% and 56.2%. Those estimates differ by about 14.7 percentage points, so `Mismatch` should progress from `PENDING` to `FAULT` after 100 ms in the current code. If a log continues to say `APPS: OK` and `Mismatch: ... (OK)` for that stable input, confirm the flashed build; the newly added mismatch field exposes the inconsistency.
 
-The table says the released-state inhibit measured about 1.3 V despite expecting HIGH. A 1.3 V measurement at PA7 is not a valid logic HIGH. If `STATUS` reports `Inhibit PA7: HIGH`, measure directly at PA7 with the downstream load disconnected and a high-impedance meter. A mismatch between the serial logic level and pin voltage is an electrical output/path issue, separate from APPS calculations.
+The board schematic (`AER/docs/Schematic_2027_appsbspd_2026-10-13.pdf`) labels MCU PA7 and the board output as the same `APPS/BC_Fail` net, with R3 = 10 kΩ pulling the net to ground. It shows no inverter on that net and includes a note that inversion is no longer needed for the digital output. This agrees with the firmware: PA7 LOW asserts inhibit/fail; PA7 HIGH releases it. Therefore, if the testpoint is on that same net, 1.3 V is not the expected healthy HIGH. Check the serial `Inhibit request` and `PA7 read` fields, measure at PA7 and the output testpoint with a high-impedance meter, and check whether an external connected input is pulling the net down. Do not invert the firmware polarity based on the 1.3 V measurement.
 
 The normal released sensor voltages in the supplied table differ by about 673 mV (1.543 V vs 0.870 V). That is not by itself a fault: the plausibility test compares normalized travel, not millivolts. The logged `APPS_DIFF` was that voltage difference and was easy to confuse with the actual rule comparison; the updated status labels distinguish them.
 
@@ -80,3 +80,15 @@ Formula SAE 2027 V1.0 T.4.2 requires redundant APPS fault detection and stopping
 Also, EV.8.7 requires a **standalone nonprogrammable BSPD** in addition to EV.4.7. It monitors hard braking together with tractive-system current corresponding to 5 kW for more than 0.5 s, and opens the Shutdown Circuit for an open/short sensor input. The firmware in this repository does not measure tractive current or implement that standalone BSPD function. Do not treat the MCU APPS/brake interlock as a replacement for the BSPD.
 
 Official rules are published on the [Formula SAE Rules resources page](https://www.fsaeonline.com/cdsweb/gen/DocumentResources.aspx); SAE identifies the 2027 rules as published [here](https://www.fsaeonline.com/cdsweb/app/NewsItem.aspx?NewsItemID=219f84d4-72a6-4672-9125-7f69d790ae3a). Confirm rule wording against the official 2027 Rules V1 PDF and current official interpretations before design sign-off.
+
+## Simulated logic checks
+
+Run the hardware-independent tests from the repository root:
+
+```sh
+sh tests/run_apps_logic_tests.sh
+```
+
+The tests compile `Core/Src/apps_logic.c` with the host C compiler. That same module is called by the MCU firmware, so the host checks exercise divider conversion, calibrated travel normalization, APPS range faults, mismatch timing, brake thresholding, and the shutdown latch. They do not model ADC electrical behavior, DMA/USB reliability, GPIO voltage under load, or the vehicle shutdown circuit.
+
+With the firmware running and USB serial open, send `SELFTEST`. It runs simulated ADC scans through the same logic using the currently loaded calibration and prints CSV rows with simulated ADC inputs, expected and actual APPS fault, brake classification, latch state, and normalized travel. The self-test has private state and does not write PA7 or change the live latch. It does briefly occupy the main loop, so run it only on a secured bench setup with the vehicle disabled. Rows marked `FAIL` mean the implementation disagrees with the expected result. Brake invalid-low/high checks are not implemented; firmware classifies brake from the threshold only.
