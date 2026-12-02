@@ -1,5 +1,6 @@
-# Changes Made to Main for the Integration Test (APPS-BSPD)
+# Changes Made to Main for the Integration Test (APPS-BSPD) 
 
+> just personal notes - not very important
 ## Summary
 
 The decision making in `main.c`'s main loop was moved to a hardware-free function, `AppsProcess()`, 34 tests now run that function with fake readings and a fake clock.
