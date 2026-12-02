@@ -111,7 +111,7 @@ typedef struct
   uint8_t expectedLatch;
 } SelfTestCase;
 
-#define SELFTEST_CASE_COUNT 22U
+#define SELFTEST_CASE_COUNT 30U
 static SelfTestCase selfTestCases[SELFTEST_CASE_COUNT];
 static uint8_t selfTestActive = 0U;
 static uint8_t selfTestIndex = 0U;
@@ -450,6 +450,17 @@ static void RunLogicSelfTest(void)
   SelfTestSetCase(i++, "short_mismatch_resolved", a1_40, a2_40, brakeLow, 2050U, 0U, 0U, 0U);
   SelfTestSetCase(i++, "brake_just_below_threshold", a1_0, a2_0, brakeLow, 2051U, 0U, 0U, 0U);
   SelfTestSetCase(i++, "brake_at_threshold", a1_0, a2_0, brakeHigh, 2052U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_770", a1_0, a2_0, 770U, 2053U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_771", a1_0, a2_0, 771U, 2054U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_772", a1_0, a2_0, 772U, 2055U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_773", a1_0, a2_0, 773U, 2056U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_774", a1_0, a2_0, 774U, 2057U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "noise_below_trip", (uint16_t)(a1_25 + 1U),
+                  (uint16_t)(a2_25 + 1U), 772U, 2058U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "noise_crosses_trip", (uint16_t)(a1_25 + 1U),
+                  (uint16_t)(a2_25 + 1U), 773U, 2059U, 0U, 1U, 1U);
+  SelfTestSetCase(i++, "noise_falls_below_latched", (uint16_t)(a1_25 + 1U),
+                  (uint16_t)(a2_25 + 1U), 772U, 2060U, 0U, 0U, 1U);
   selfTestActive = 1U;
 }
 

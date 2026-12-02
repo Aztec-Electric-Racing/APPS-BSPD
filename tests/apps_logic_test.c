@@ -170,6 +170,25 @@ int main(void)
   r = Step(&state, a1_0, a2_0, APPS_LOGIC_ADC_MAX_COUNTS, 501U);
   CHECK(r.brake_pressed && !r.apps_fault && !r.shutdown_latched);
 
+  /* Sweep several counts across the threshold to model quantized/noisy ADC input. */
+  for (uint16_t brake = 769U; brake <= 777U; ++brake)
+  {
+    r = Step(&state, a1_0, a2_0, brake, 502U + brake);
+    CHECK(r.brake_pressed == (brake >= APPS_LOGIC_BRAKE_ENGAGED_COUNTS));
+    CHECK(!r.apps_fault && !r.shutdown_latched);
+  }
+
+  /* A single threshold-crossing sample with demand above 25% trips and stays latched. */
+  r = Step(&state, (uint16_t)(a1_25 + 1U), (uint16_t)(a2_25 + 1U),
+           brake_pressed - 1U, 600U);
+  CHECK(!r.brake_pressed && !r.shutdown_latched);
+  r = Step(&state, (uint16_t)(a1_25 + 1U), (uint16_t)(a2_25 + 1U),
+           brake_pressed, 601U);
+  CHECK(r.brake_pressed && r.shutdown_latched);
+  r = Step(&state, (uint16_t)(a1_25 + 1U), (uint16_t)(a2_25 + 1U),
+           brake_pressed - 1U, 602U);
+  CHECK(!r.brake_pressed && r.shutdown_latched);
+
   printf("APPS logic tests: %u checks, %u failures\n", checks, failures);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
