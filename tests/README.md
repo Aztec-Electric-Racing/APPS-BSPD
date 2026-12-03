@@ -11,7 +11,7 @@ This project utilizes the Unity C test framework, as well as CMake/CTest.
 |-----------|---------------------------|---------------------------|
 |What they run|One function with hand-picked inputs|`AppsProcess()`: raw ADC readings and a clock go in, DAC values and the inhibit signal come out|
 |What they catch|Error on math logic or wrong boundaries within a function|Wrong wiring between functions and a state that must survive from one loop pass to the next|
-|Location|[tests/unit/](tests/unit/)|[tests/integration/](tests/integration/)|
+|Location|[tests/unit/](tests/unit)|[tests/integration/](tests/integration)|
 
 A failing unit tests points at one function while a failing integration tests ays something in the chain is wrong. Utilize unit tests to find where.
 
