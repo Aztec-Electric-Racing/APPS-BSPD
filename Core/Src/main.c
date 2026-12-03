@@ -48,8 +48,8 @@ typedef struct
 
 /* How often the console heartbeat line is printed when enabled */
 #define HEARTBEAT_PERIOD_MS     1000
-/* PA7 (APPS/BC_Fail) is the throttle/brake inhibit output: HIGH = OK/enabled, LOW = inhibit.
- * The board has a 10k pull-down (R3), so a Hi-Z pin also inhibits. PB3/PB6 are fan/pump PWM. */
+/* PA7 (APPS/BC_Fail): HIGH drives the isolated PM100 Enable line active-low;
+ * LOW disables it. The 10k pull-down (R3) makes a Hi-Z output fail safe. */
 #define INHIBIT_GPIO_PORT       GPIOA
 #define INHIBIT_GPIO_PIN        GPIO_PIN_7
 #define APPS_TRIP_PERMILLE      APPS_LOGIC_TRIP_PERMILLE
@@ -97,7 +97,7 @@ uint16_t throttlePermille = 0;
 uint16_t apps1Permille = 0;
 uint16_t apps2Permille = 0;
 uint16_t brakePermille = 0;
-static AppsLogicState appsLogicState = {0U, 1U, 0U, 1U};
+static AppsLogicState appsLogicState = {0U, 1U, 0U, 1U, 0U};
 
 typedef struct
 {
@@ -108,14 +108,15 @@ typedef struct
   uint32_t tick;
   uint8_t expectedFault;
   uint8_t expectedBrake;
+  uint8_t expectedEnable;
   uint8_t expectedLatch;
 } SelfTestCase;
 
-#define SELFTEST_CASE_COUNT 30U
+#define SELFTEST_CASE_COUNT 36U
 static SelfTestCase selfTestCases[SELFTEST_CASE_COUNT];
 static uint8_t selfTestActive = 0U;
 static uint8_t selfTestIndex = 0U;
-static AppsLogicState selfTestLogicState = {0U, 0U, 0U, 1U};
+static AppsLogicState selfTestLogicState = {0U, 0U, 0U, 1U, 0U};
 
 uint8_t heartbeatEnabled = 0;
 /* USER CODE END PV */
@@ -145,7 +146,8 @@ static void ProcessLogicSelfTest(void);
 static void SelfTestSetCase(uint8_t index, const char *name,
                             uint16_t a1, uint16_t a2, uint16_t brake,
                             uint32_t tick, uint8_t expectedFault,
-                            uint8_t expectedBrake, uint8_t expectedLatch);
+                            uint8_t expectedBrake, uint8_t expectedEnable,
+                            uint8_t expectedLatch);
 static void ConsoleSendString(const char* str);
 static void HandleConsoleInput(void);
 /* USER CODE END PFP */
@@ -260,9 +262,9 @@ static void UpdateAppsAndShutdown(void)
   throttlePermille = result.throttle_permille;
   brakePermille = result.brake_permille;
 
-  /* PA7: low means the shutdown request is active. */
+  /* PA7 HIGH drives the isolated PM100 Enable line active-low. */
   HAL_GPIO_WritePin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN,
-                    (result.sensors_valid && !throttleBrakeLatched) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                    result.inverter_enabled ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
 static void SendStatusLine(const char* prefix)
@@ -283,13 +285,14 @@ static void SendStatusLine(const char* prefix)
       (ee.sens2Lower <= sensor2) && (sensor2 <= ee.sens2Upper);
   const char *mismatchState = !diagnosticSensorsValid ? "N/A" :
       (appsLogicState.mismatch_timing ? (appsFault ? "FAULT" : "PENDING") : "OK");
-  const char *inhibitRequest = (diagnosticSensorsValid && !throttleBrakeLatched) ?
-      "RELEASED" : "ASSERTED";
+  const char *pm100EnableRequest = appsLogicState.inverter_enabled ?
+      "ENABLED" : "DISABLED";
+  const char *pa7Command = appsLogicState.inverter_enabled ? "HIGH" : "LOW";
   const char *pa7Read = (HAL_GPIO_ReadPin(INHIBIT_GPIO_PORT, INHIBIT_GPIO_PIN) == GPIO_PIN_SET) ?
       "HIGH" : "LOW";
 
   snprintf(msg, sizeof(msg),
-           "%s up %lus | ADC scan %lu | APPS: %s | Travel estimate: APPS1 %u.%u%%, APPS2 %u.%u%% | Throttle estimate: %u.%u%% | Mismatch: %u.%u pp (%s) | Brake: %s (ADC %u.%u%% FS) | Latch: %s | Inhibit request: %s | PA7 read: %s\r\n"
+           "%s up %lus | ADC scan %lu | APPS: %s | Travel estimate: APPS1 %u.%u%%, APPS2 %u.%u%% | Throttle estimate: %u.%u%% | Mismatch: %u.%u pp (%s) | Brake: %s (ADC %u.%u%% FS) | Safety latch: %s | PM100 enable request: %s | PA7 commanded: %s | PA7 read: %s\r\n"
            "ADC pins: PC4/APPS1=%u counts (%lumV), PC5/APPS2=%u counts (%lumV), PA3/Brake=%u counts\r\n"
            "APPS sensor-side (divider compensated): APPS1=%lumV [LOW %lumV, HIGH %lumV]; APPS2=%lumV [LOW %lumV, HIGH %lumV]\r\n"
            "Sensor voltage delta (APPS1-APPS2; not the plausibility metric): %+ldmV\r\n\r\n",
@@ -300,7 +303,7 @@ static void SendStatusLine(const char* prefix)
            mismatchPermille / 10U, mismatchPermille % 10U, mismatchState,
            brakesPressed ? "PRESSED" : "released", brakePermille / 10U, brakePermille % 10U,
            throttleBrakeLatched ? "SET" : "CLEAR",
-           inhibitRequest, pa7Read,
+           pm100EnableRequest, pa7Command, pa7Read,
            adc1, COUNTS_TO_MV(adc1), adc2, COUNTS_TO_MV(adc2), checkedBrakeAdc,
            COUNTS_TO_MV(sensor1), COUNTS_TO_MV(ee.sens1Lower), COUNTS_TO_MV(ee.sens1Upper),
            COUNTS_TO_MV(sensor2), COUNTS_TO_MV(ee.sens2Lower), COUNTS_TO_MV(ee.sens2Upper),
@@ -350,6 +353,25 @@ static uint16_t SelfTestAdcAtOrAboveTravel(uint16_t lower, uint16_t upper,
   return ADC_MAX_COUNTS;
 }
 
+static uint16_t SelfTestAdcAtOrBelowTravel(uint16_t lower, uint16_t upper,
+                                           uint16_t targetPermille)
+{
+  uint16_t bestAdc = 0U;
+  uint16_t bestTravel = 0U;
+  for (uint32_t adc = 0U; adc <= ADC_MAX_COUNTS; ++adc)
+  {
+    uint16_t sensor = AdcToSensorCounts((uint16_t)adc);
+    uint16_t travel = AppsLogic_Normalize(sensor, lower, upper);
+    if ((sensor >= lower) && (sensor <= upper) &&
+        (travel <= targetPermille) && (travel >= bestTravel))
+    {
+      bestAdc = (uint16_t)adc;
+      bestTravel = travel;
+    }
+  }
+  return bestAdc;
+}
+
 static void SelfTestCsvRow(const SelfTestCase *testCase, AppsLogicState *state)
 {
   char row[192];
@@ -359,12 +381,14 @@ static void SelfTestCsvRow(const SelfTestCase *testCase, AppsLogicState *state)
       (uint16_t)ee.sens2Lower, (uint16_t)ee.sens2Upper, testCase->tick);
   uint8_t pass = (r.apps_fault == testCase->expectedFault) &&
                  (r.brake_pressed == testCase->expectedBrake) &&
+                 (r.inverter_enabled == testCase->expectedEnable) &&
                  (r.shutdown_latched == testCase->expectedLatch);
   snprintf(row, sizeof(row),
-      "%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u.%u,%u,%s\r\n",
+      "%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u.%u,%u,%s\r\n",
       testCase->name, testCase->apps1, testCase->apps2, testCase->brake,
       testCase->expectedFault, r.apps_fault,
       testCase->expectedBrake, r.brake_pressed,
+      testCase->expectedEnable, r.inverter_enabled,
       testCase->expectedLatch, r.shutdown_latched,
       r.apps1_permille, r.apps2_permille, r.mismatch_permille,
       r.mismatch_permille / 10U, r.mismatch_permille % 10U,
@@ -375,7 +399,8 @@ static void SelfTestCsvRow(const SelfTestCase *testCase, AppsLogicState *state)
 static void SelfTestSetCase(uint8_t index, const char *name,
                             uint16_t a1, uint16_t a2, uint16_t brake,
                             uint32_t tick, uint8_t expectedFault,
-                            uint8_t expectedBrake, uint8_t expectedLatch)
+                            uint8_t expectedBrake, uint8_t expectedEnable,
+                            uint8_t expectedLatch)
 {
   SelfTestCase *testCase = &selfTestCases[index];
   testCase->name = name;
@@ -385,13 +410,14 @@ static void SelfTestSetCase(uint8_t index, const char *name,
   testCase->tick = tick;
   testCase->expectedFault = expectedFault;
   testCase->expectedBrake = expectedBrake;
+  testCase->expectedEnable = expectedEnable;
   testCase->expectedLatch = expectedLatch;
 }
 
 /* Runs only against a private logic state and never writes the real PA7 output. */
 static void RunLogicSelfTest(void)
 {
-  selfTestLogicState = (AppsLogicState){0U, 0U, 0U, 1U};
+  selfTestLogicState = (AppsLogicState){0U, 0U, 0U, 1U, 0U};
   selfTestIndex = 0U;
   uint16_t a1_0 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
                                       (uint16_t)ee.sens1Upper, 0U);
@@ -401,6 +427,18 @@ static void RunLogicSelfTest(void)
                                              (uint16_t)ee.sens1Upper, 50U);
   uint16_t a2_5 = SelfTestAdcAtOrAboveTravel((uint16_t)ee.sens2Lower,
                                              (uint16_t)ee.sens2Upper, 50U);
+  uint16_t a1_2pct = SelfTestAdcAtOrBelowTravel((uint16_t)ee.sens1Lower,
+                                               (uint16_t)ee.sens1Upper, 20U);
+  uint16_t a1_2_5pct = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
+                                           (uint16_t)ee.sens1Upper, 25U);
+  uint16_t a2_2_5pct = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                           (uint16_t)ee.sens2Upper, 25U);
+  uint16_t a2_4pct = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
+                                         (uint16_t)ee.sens2Upper, 40U);
+  uint16_t a1_3pct = SelfTestAdcAtOrAboveTravel((uint16_t)ee.sens1Lower,
+                                                (uint16_t)ee.sens1Upper, 30U);
+  uint16_t a2_3pct = SelfTestAdcAtOrAboveTravel((uint16_t)ee.sens2Lower,
+                                                (uint16_t)ee.sens2Upper, 30U);
   uint16_t a1_100 = SelfTestAdcAtTravel((uint16_t)ee.sens1Lower,
                                         (uint16_t)ee.sens1Upper, 1000U);
   uint16_t a2_100 = SelfTestAdcAtTravel((uint16_t)ee.sens2Lower,
@@ -426,41 +464,53 @@ static void RunLogicSelfTest(void)
   uint16_t brakeLow = APPS_LOGIC_BRAKE_ENGAGED_COUNTS - 1U;
   uint16_t brakeHigh = APPS_LOGIC_BRAKE_ENGAGED_COUNTS;
 
-  ConsoleSendString("case,apps1_adc,apps2_adc,brake_adc,expected_apps_fault,actual_apps_fault,expected_brake_pressed,actual_brake_pressed,expected_latch,actual_latch,apps1_permille,apps2_permille,mismatch_permille,mismatch_percentage_points,mismatch_timing,result\r\n");
+  ConsoleSendString("case,apps1_adc,apps2_adc,brake_adc,expected_apps_fault,actual_apps_fault,expected_brake_pressed,actual_brake_pressed,expected_enable,actual_enable,expected_latch,actual_latch,apps1_permille,apps2_permille,mismatch_permille,mismatch_percentage_points,mismatch_timing,result\r\n");
   uint8_t i = 0U;
-  SelfTestSetCase(i++, "released_0pct", a1_0, a2_0, brakeLow, 0U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "normal_25pct", a1_25, a2_25, brakeLow, 1U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "full_travel_no_brake", a1_100, a2_100, brakeLow, 2U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "brake_at_24pct", a1_24, a2_24, brakeHigh, 3U, 0U, 1U, 0U);
-  SelfTestSetCase(i++, "brake_at_25pct", a1_25, a2_25, brakeHigh, 4U, 0U, 1U, 0U);
-  SelfTestSetCase(i++, "brake_above_25pct", a1_26, a2_26, brakeHigh, 5U, 0U, 1U, 1U);
-  SelfTestSetCase(i++, "latched_brake_released", a1_26, a2_26, brakeLow, 6U, 0U, 0U, 1U);
-  SelfTestSetCase(i++, "clear_at_or_above_5pct", a1_5, a2_5, brakeLow, 7U, 0U, 0U, 1U);
-  SelfTestSetCase(i++, "clear_below_5pct", a1_0, a2_0, brakeLow, 8U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "apps1_below_range", 0U, a2_40, brakeLow, 9U, 1U, 0U, 1U);
-  SelfTestSetCase(i++, "apps1_above_range", 4095U, a2_40, brakeLow, 10U, 1U, 0U, 1U);
-  SelfTestSetCase(i++, "apps2_below_range", a1_40, 0U, brakeLow, 11U, 1U, 0U, 1U);
-  SelfTestSetCase(i++, "apps2_above_range", a1_40, 4095U, brakeLow, 12U, 1U, 0U, 1U);
-  SelfTestSetCase(i++, "recover_to_agreement", a1_0, a2_0, brakeLow, 13U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "mismatch_pending_0ms", a1_40, a2_55, brakeLow, 1000U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "mismatch_pending_100ms", a1_40, a2_55, brakeLow, 1100U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "mismatch_fault_101ms", a1_40, a2_55, brakeLow, 1101U, 1U, 0U, 1U);
-  SelfTestSetCase(i++, "short_mismatch_start", a1_0, a2_0, brakeLow, 2000U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "short_mismatch_pending", a1_40, a2_55, brakeLow, 2010U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "short_mismatch_resolved", a1_40, a2_40, brakeLow, 2050U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "brake_just_below_threshold", a1_0, a2_0, brakeLow, 2051U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "brake_at_threshold", a1_0, a2_0, brakeHigh, 2052U, 0U, 1U, 0U);
-  SelfTestSetCase(i++, "brake_sweep_770", a1_0, a2_0, 770U, 2053U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "brake_sweep_771", a1_0, a2_0, 771U, 2054U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "brake_sweep_772", a1_0, a2_0, 772U, 2055U, 0U, 0U, 0U);
-  SelfTestSetCase(i++, "brake_sweep_773", a1_0, a2_0, 773U, 2056U, 0U, 1U, 0U);
-  SelfTestSetCase(i++, "brake_sweep_774", a1_0, a2_0, 774U, 2057U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "released_0pct", a1_0, a2_0, brakeLow, 0U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "normal_25pct", a1_25, a2_25, brakeLow, 1U, 0U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "full_travel_no_brake", a1_100, a2_100, brakeLow, 2U, 0U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "brake_at_24pct", a1_24, a2_24, brakeHigh, 3U, 0U, 1U, 1U, 0U);
+  SelfTestSetCase(i++, "brake_at_25pct", a1_25, a2_25, brakeHigh, 4U, 0U, 1U, 1U, 0U);
+  SelfTestSetCase(i++, "brake_above_25pct", a1_26, a2_26, brakeHigh, 5U, 0U, 1U, 0U, 1U);
+  SelfTestSetCase(i++, "latched_brake_released", a1_26, a2_26, brakeLow, 6U, 0U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "clear_at_or_above_5pct", a1_5, a2_5, brakeLow, 7U, 0U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "clear_below_5pct", a1_0, a2_0, brakeLow, 8U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "apps1_below_range", 0U, a2_40, brakeLow, 9U, 1U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "apps1_above_range", 4095U, a2_40, brakeLow, 10U, 1U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "apps2_below_range", a1_40, 0U, brakeLow, 11U, 1U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "apps2_above_range", a1_40, 4095U, brakeLow, 12U, 1U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "recover_to_agreement", a1_0, a2_0, brakeLow, 13U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "mismatch_pending_0ms", a1_40, a2_55, brakeLow, 1000U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "mismatch_pending_100ms", a1_40, a2_55, brakeLow, 1100U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "mismatch_fault_101ms", a1_40, a2_55, brakeLow, 1101U, 1U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "short_mismatch_start", a1_0, a2_0, brakeLow, 2000U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "short_mismatch_pending", a1_40, a2_55, brakeLow, 2010U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "short_mismatch_resolved", a1_40, a2_40, brakeLow, 2050U, 0U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "brake_just_below_threshold", a1_0, a2_0, brakeLow, 2051U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_at_threshold", a1_0, a2_0, brakeHigh, 2052U, 0U, 1U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_770", a1_0, a2_0, 770U, 2053U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_771", a1_0, a2_0, 771U, 2054U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_772", a1_0, a2_0, 772U, 2055U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_773", a1_0, a2_0, 773U, 2056U, 0U, 1U, 0U, 0U);
+  SelfTestSetCase(i++, "brake_sweep_774", a1_0, a2_0, 774U, 2057U, 0U, 1U, 0U, 0U);
   SelfTestSetCase(i++, "noise_below_trip", (uint16_t)(a1_25 + 1U),
-                  (uint16_t)(a2_25 + 1U), 772U, 2058U, 0U, 0U, 0U);
+                  (uint16_t)(a2_25 + 1U), 772U, 2058U, 0U, 0U, 1U, 0U);
   SelfTestSetCase(i++, "noise_crosses_trip", (uint16_t)(a1_25 + 1U),
-                  (uint16_t)(a2_25 + 1U), 773U, 2059U, 0U, 1U, 1U);
+                  (uint16_t)(a2_25 + 1U), 773U, 2059U, 0U, 1U, 0U, 1U);
   SelfTestSetCase(i++, "noise_falls_below_latched", (uint16_t)(a1_25 + 1U),
-                  (uint16_t)(a2_25 + 1U), 772U, 2060U, 0U, 0U, 1U);
+                  (uint16_t)(a2_25 + 1U), 772U, 2060U, 0U, 0U, 0U, 1U);
+  SelfTestSetCase(i++, "enable_hyst_reset_below_5pct", a1_0, a2_0,
+                  brakeLow, 2061U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "enable_requires_both_3pct", a1_2pct, a2_4pct,
+                  brakeLow, 2062U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "enable_band_2_5pct_from_off", a1_2_5pct, a2_2_5pct,
+                  brakeLow, 2063U, 0U, 0U, 0U, 0U);
+  SelfTestSetCase(i++, "enable_at_or_above_3pct", a1_3pct, a2_3pct,
+                  brakeLow, 2064U, 0U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "enable_band_one_2_5_one_4pct", a1_2_5pct, a2_4pct,
+                  brakeLow, 2065U, 0U, 0U, 1U, 0U);
+  SelfTestSetCase(i++, "disable_one_at_or_below_2pct", a1_2pct, a2_4pct,
+                  brakeLow, 2066U, 0U, 0U, 0U, 0U);
   selfTestActive = 1U;
 }
 

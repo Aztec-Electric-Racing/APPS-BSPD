@@ -10,6 +10,8 @@
 #define APPS_LOGIC_MISMATCH_TIME_MS     100U
 #define APPS_LOGIC_TRIP_PERMILLE        250U
 #define APPS_LOGIC_CLEAR_PERMILLE       50U
+#define APPS_LOGIC_INVERTER_DISABLE_PERMILLE 20U
+#define APPS_LOGIC_INVERTER_ENABLE_PERMILLE  30U
 
 #define APPS_LOGIC_BRAKE_DIVIDER_NUM    72U
 #define APPS_LOGIC_BRAKE_DIVIDER_DEN    100U
@@ -28,6 +30,7 @@ typedef struct {
   uint8_t apps_fault;
   uint32_t mismatch_start_ms;
   uint8_t shutdown_latched;
+  uint8_t inverter_enabled;
 } AppsLogicState;
 
 typedef struct {
@@ -41,6 +44,7 @@ typedef struct {
   uint16_t brake_permille;
   uint16_t mismatch_permille;
   uint8_t mismatch_timing;
+  uint8_t inverter_enabled;
 } AppsLogicResult;
 
 uint16_t AppsLogic_AdcToSensorCounts(uint16_t adc_counts);

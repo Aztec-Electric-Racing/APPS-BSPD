@@ -96,7 +96,27 @@ AppsLogicResult AppsLogic_Update(AppsLogicState *state,
 
   (void)AppsLogic_UpdateLatch(state, result.sensors_valid, result.apps_fault,
                               result.brake_pressed, result.throttle_permille);
+
+  /* Low pedal demand turns the PM100 enable off without setting a fault latch.
+   * Hysteresis avoids toggling around the zero-demand threshold. */
+  if (!result.sensors_valid || result.apps_fault || state->shutdown_latched ||
+      state->mismatch_timing)
+  {
+    state->inverter_enabled = 0U;
+  }
+  else if ((result.apps1_permille <= APPS_LOGIC_INVERTER_DISABLE_PERMILLE) ||
+           (result.apps2_permille <= APPS_LOGIC_INVERTER_DISABLE_PERMILLE))
+  {
+    state->inverter_enabled = 0U;
+  }
+  else if ((result.apps1_permille >= APPS_LOGIC_INVERTER_ENABLE_PERMILLE) &&
+           (result.apps2_permille >= APPS_LOGIC_INVERTER_ENABLE_PERMILLE))
+  {
+    state->inverter_enabled = 1U;
+  }
+
   result.mismatch_timing = state->mismatch_timing;
   result.shutdown_latched = state->shutdown_latched;
+  result.inverter_enabled = state->inverter_enabled;
   return result;
 }
